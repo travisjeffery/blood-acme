@@ -1,0 +1,126 @@
+namespace acme.core
+
+/// JSON Web Key (JWK, RFC 7517) public key representations supported for ACME account keys
+/// and RFC 7638 thumbprint computation.
+@derive(Eq, Show)
+pub enum Jwk {
+    /// Elliptic curve public key (`crv`: `"P-256"` or `"P-384"`, base64url `x` and `y`).
+    Ec {
+        crv: str
+        x: str
+        y: str
+    }
+    /// RSA public key (base64url modulus `n` and public exponent `e`).
+    Rsa {
+        n: str
+        e: str
+    }
+}
+
+/// Builds a P-256 EC [[Jwk]] from a [[P256Key]].
+pub fn Jwk.from_p256_key(key: P256Key) -> Jwk {
+    let (x, y) = key.public_xy()
+    Jwk.Ec {
+        crv: "P-256",
+        x: base64url_encode(x),
+        y: base64url_encode(y),
+    }
+}
+
+/// Builds a P-256 EC [[Jwk]] from a 65-byte uncompressed SEC 1 public point (`0x04 || X || Y`).
+pub fn Jwk.from_p256_uncompressed(point: [u8]) -> Jwk fails { Error } {
+    if !p256_point_valid(point) {
+        fail Error.InvalidKey { reason: "invalid uncompressed P-256 public point" }
+    }
+    Jwk.Ec {
+        crv: "P-256",
+        x: base64url_encode(point[1..33]),
+        y: base64url_encode(point[33..65]),
+    }
+}
+
+/// Builds an RSA [[Jwk]] from big-endian unsigned modulus `n` and public exponent `e` bytes.
+pub fn Jwk.from_rsa_bytes(n_bytes: [u8], e_bytes: [u8]) -> Jwk fails { Error } {
+    if n_bytes.len() == 0 || e_bytes.len() == 0 {
+        fail Error.InvalidKey { reason: "RSA modulus and exponent must be non-empty" }
+    }
+    Jwk.Rsa {
+        n: base64url_encode(n_bytes),
+        e: base64url_encode(e_bytes),
+    }
+}
+
+/// Validates that a JWK's coordinates/components are valid unpadded base64url and curve/kty are
+/// well-formed, then returns the canonical RFC 7638 §3.2 JSON representation with members in
+/// strict lexicographical order and no whitespace.
+pub fn Jwk.canonical_json(jwk: Jwk) -> str fails { Error } {
+    match jwk {
+        .Ec { crv, x, y } => {
+            if crv != "P-256" && crv != "P-384" && crv != "P-521" {
+                fail Error.InvalidJws { reason: "unsupported EC JWK curve: $crv" }
+            }
+            if x.is_empty() || y.is_empty() || !is_valid_base64url(x) || !is_valid_base64url(y) {
+                fail Error.InvalidJws { reason: "EC JWK coordinates must be valid base64url" }
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(crv.len() + x.len() + y.len() + 36)
+            out.push_str(r#"{"crv":""#)
+            out.push_str(crv)
+            out.push_str(r#"","kty":"EC","x":""#)
+            out.push_str(x)
+            out.push_str(r#"","y":""#)
+            out.push_str(y)
+            out.push_str(r#""}"#)
+            std.bytes.Bytes.into_str(move out) ?? ""
+        }
+        .Rsa { n, e } => {
+            if n.is_empty() || e.is_empty() || !is_valid_base64url(n) || !is_valid_base64url(e) {
+                fail Error.InvalidJws { reason: "RSA JWK n/e must be valid base64url" }
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.len() + e.len() + 32)
+            out.push_str(r#"{"e":""#)
+            out.push_str(e)
+            out.push_str(r#"","kty":"RSA","n":""#)
+            out.push_str(n)
+            out.push_str(r#""}"#)
+            std.bytes.Bytes.into_str(move out) ?? ""
+        }
+    }
+}
+
+/// Computes the raw 32-byte SHA-256 JWK Thumbprint defined in RFC 7638 §3.
+pub fn Jwk.thumbprint(jwk: Jwk) -> [u8; 32] fails { Error } {
+    let canonical: str = jwk.canonical_json()?
+    std.crypto.sha256(canonical)
+}
+
+/// Computes the base64url-encoded SHA-256 JWK Thumbprint defined in RFC 7638 §3 and used by
+/// ACME RFC 8555 §8.1 key authorizations.
+pub fn Jwk.thumbprint_b64(jwk: Jwk) -> str fails { Error } {
+    let digest: [u8; 32] = jwk.thumbprint()?
+    base64url_encode(digest)
+}
+
+/// Converts a P-256 EC [[Jwk]] back to its 65-byte uncompressed SEC 1 point (`0x04 || X || Y`).
+pub fn Jwk.to_p256_uncompressed(jwk: Jwk) -> [u8; 65] fails { Error } {
+    match jwk {
+        .Ec { crv, x, y } => {
+            if crv != "P-256" {
+                fail Error.InvalidKey { reason: "expected P-256 JWK, got $crv" }
+            }
+            let xb: Vec<u8> = base64url_decode(x)?
+            let yb: Vec<u8> = base64url_decode(y)?
+            if xb.len() != 32 || yb.len() != 32 {
+                fail Error.InvalidKey { reason: "P-256 JWK x and y must each decode to 32 bytes" }
+            }
+            let pt: [u8; 65] = [0u8; 65]
+            pt[0] = 0x04u8
+            let _ = std.slice.copy_bytes(mut pt[1..33], xb.view_of())
+            let _ = std.slice.copy_bytes(mut pt[33..65], yb.view_of())
+            if !p256_point_valid(pt) {
+                fail Error.InvalidKey { reason: "JWK coordinates do not lie on P-256" }
+            }
+            pt
+        }
+        .Rsa { .. } => fail Error.InvalidKey { reason: "expected EC P-256 JWK, got RSA" }
+    }
+}

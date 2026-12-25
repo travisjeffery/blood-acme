@@ -1,0 +1,14 @@
+/// `acme-examples`: runnable examples for `blood-acme`.
+Package {
+    name: "acme-examples"
+    version: "0.1.0"
+    src: "src"
+    entry: "acme_example.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "acme", source: .Path { path: "../.." }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "acme.core", source: .Path { path: "../../pkg/core" }, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,53 @@
+namespace acme_example
+
+// Tests mirroring the README.md usage snippets so every documented example is verified to compile
+// and pass under `blood test`.
+
+test "README pure acme.core snippet: key, thumbprint, HTTP-01/DNS-01, CSR, and renewal check" {
+    let key: acme.core.P256Key = acme.core.P256Key.from_array([0x2au8; 32])?
+    defer key.wipe()
+
+    let jwk: acme.core.Jwk = acme.core.Jwk.from_p256_key(key)
+    let thumbprint: str = jwk.thumbprint_b64()?
+    assert !thumbprint.is_empty()
+
+    let token: str = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"
+    let key_auth: str = acme.core.key_authorization(token, jwk)?
+    let dns_name: str = acme.core.dns01_record_name("*.example.com")?
+    let dns_txt: str = acme.core.dns01_digest(token, jwk)?
+    assert key_auth == "$token.$thumbprint"
+    assert dns_name == "_acme-challenge.example.com"
+    assert !dns_txt.is_empty()
+
+    let csr_req: acme.core.CsrRequest = acme.core.CsrRequest.for_dns_names(["example.com", "www.example.com"], true)
+    let csr_der: Vec<u8> = acme.core.build_csr_p256(csr_req, key)?
+    let verified: acme.core.ParsedCsr = acme.core.verify_csr_p256_der(csr_der.view_of())?
+    assert verified.sans.len() == 2
+
+    let cert: acme.core.CertInfo = acme.core.CertInfo {
+        not_before: 1_767_225_600,
+        not_after: 1_775_001_600,
+        dns_names: ["example.com"],
+    }
+    assert !acme.core.needs_renewal(cert, 1_775_001_600 - 45 * 86_400)
+    assert acme.core.needs_renewal(cert, 1_775_001_600 - 15 * 86_400)
+}
+
+test "README client and HTTP-01 file responder configuration snippet compiles and runs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/etc/acme")?
+        let account_key: acme.core.P256Key = acme.load_or_generate_key("/etc/acme/account.key.pem")?
+        defer account_key.wipe()
+
+        let cfg: acme.ClientConfig = acme.ClientConfig.default()
+        assert cfg.directory_url == acme.LETS_ENCRYPT_STAGING_URL
+
+        let client: acme.Client = acme.Client.new(move cfg, account_key)
+        let responder: acme.Http01FileResponder = acme.Http01FileResponder.new("/var/www/html")
+        let token: str = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"
+        let key_auth: str = client.key_authorization(token)?
+        responder.publish(token, key_auth)?
+        assert std.sys.Fs.exists("/var/www/html/.well-known/acme-challenge/$token")?
+        responder.remove(token)?
+    }
+}

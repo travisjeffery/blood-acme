@@ -1,0 +1,350 @@
+namespace acme.core
+
+/// Subject Alternative Name (SAN) entry included in a PKCS#10 Certificate Signing Request.
+@derive(Eq, Show)
+pub enum SanEntry {
+    /// DNS hostname or wildcard (`example.com`, `*.example.com`).
+    Dns(str)
+    /// IPv4 address octets.
+    Ip4([u8; 4])
+    /// IPv6 address octets.
+    Ip6([u8; 16])
+}
+
+/// Parameters for building an RFC 2986 PKCS#10 Certificate Signing Request.
+@derive(Eq, Show)
+pub struct CsrRequest {
+    /// Optional Subject Common Name (CN). Left empty if `.None` (modern ACME CAs read SANs).
+    pub common_name: Option<str> = .None
+    /// Non-empty list of Subject Alternative Names (DNS names and/or IP addresses).
+    pub sans: Vec<SanEntry> = []
+}
+
+/// Builds a [[CsrRequest]] for one or more DNS names, optionally setting the first name as CN.
+pub fn CsrRequest.for_dns_names(dns_names: Vec<str>, include_common_name: bool = false) -> CsrRequest {
+    let cn: Option<str> = if include_common_name && dns_names.len() > 0 {
+        .Some(dns_names[0].clone())
+    } else {
+        .None
+    }
+    let sans: Vec<SanEntry> = [SanEntry.Dns(name.clone()) for name in dns_names]
+    CsrRequest { common_name: cn, sans }
+}
+
+/// OID `2.5.4.3` (commonName).
+priv const OID_COMMON_NAME: [u8; 3] = [0x55u8, 0x04u8, 0x03u8]
+/// OID `1.2.840.113549.1.9.14` (PKCS#9 extensionRequest).
+priv const OID_EXTENSION_REQUEST: [u8; 9] = [0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x09u8, 0x0eu8]
+/// OID `2.5.29.17` (subjectAltName).
+priv const OID_SUBJECT_ALT_NAME: [u8; 3] = [0x55u8, 0x1du8, 0x11u8]
+/// OID `1.2.840.10045.4.3.2` (ecdsa-with-SHA256).
+priv const OID_ECDSA_WITH_SHA256: [u8; 8] = [0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x04u8, 0x03u8, 0x02u8]
+
+priv fn validate_dns_san(name: str) fails { Error } {
+    if name.is_empty() || name.len() > 253 {
+        fail Error.InvalidCsr { reason: "DNS SAN length must be 1..=253 bytes" }
+    }
+    let raw: [u8] = name
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '*'
+        if !ok {
+            fail Error.InvalidCsr { reason: "invalid character in DNS SAN: $name" }
+        }
+    }
+}
+
+priv fn push_subject_name(mut out: std.bytes.Bytes, common_name: Option<str>) fails { Error } {
+    let seq: u64 = der_open(mut out, DER_SEQUENCE)
+    if common_name is .Some(cn) {
+        if cn.is_empty() || cn.len() > 64 {
+            fail Error.InvalidCsr { reason: "CSR commonName must be 1..=64 bytes" }
+        }
+        let rdn: u64 = der_open(mut out, DER_SET)
+        let atv: u64 = der_open(mut out, DER_SEQUENCE)
+        der_push_oid(mut out, OID_COMMON_NAME)?
+        der_push_tlv(mut out, DER_UTF8_STRING, cn)?
+        der_close(mut out, atv)?
+        der_close(mut out, rdn)?
+    }
+    der_close(mut out, seq)?
+}
+
+priv fn push_p256_spki(mut out: std.bytes.Bytes, pub_uncompressed: [u8]) fails { Error } {
+    if !p256_point_valid(pub_uncompressed) {
+        fail Error.InvalidCsr { reason: "invalid uncompressed P-256 public key for CSR" }
+    }
+    let seq: u64 = der_open(mut out, DER_SEQUENCE)
+    let alg: u64 = der_open(mut out, DER_SEQUENCE)
+    der_push_oid(mut out, OID_EC_PUBLIC_KEY)?
+    der_push_oid(mut out, OID_PRIME256V1)?
+    der_close(mut out, alg)?
+    der_push_bit_string(mut out, pub_uncompressed)?
+    der_close(mut out, seq)?
+}
+
+priv fn push_san_extension_request(mut out: std.bytes.Bytes, sans: Vec<SanEntry>) fails { Error } {
+    // [0] IMPLICIT Attributes
+    let attrs: u64 = der_open(mut out, der_context_tag(0u8, true))
+    // Attribute { OID extensionRequest, SET { Extensions } }
+    let attr: u64 = der_open(mut out, DER_SEQUENCE)
+    der_push_oid(mut out, OID_EXTENSION_REQUEST)?
+    let vals: u64 = der_open(mut out, DER_SET)
+    let exts: u64 = der_open(mut out, DER_SEQUENCE)
+    let san_ext: u64 = der_open(mut out, DER_SEQUENCE)
+    der_push_oid(mut out, OID_SUBJECT_ALT_NAME)?
+    let san_oct: u64 = der_open(mut out, DER_OCTET_STRING)
+    let gnames: u64 = der_open(mut out, DER_SEQUENCE)
+    for entry in sans {
+        match entry {
+            .Dns(name) => {
+                validate_dns_san(name)?
+                der_push_tlv(mut out, der_context_tag(2u8, false), name)?
+            }
+            .Ip4(octets) => {
+                der_push_tlv(mut out, der_context_tag(7u8, false), octets)?
+            }
+            .Ip6(octets) => {
+                der_push_tlv(mut out, der_context_tag(7u8, false), octets)?
+            }
+        }
+    }
+    der_close(mut out, gnames)?
+    der_close(mut out, san_oct)?
+    der_close(mut out, san_ext)?
+    der_close(mut out, exts)?
+    der_close(mut out, vals)?
+    der_close(mut out, attr)?
+    der_close(mut out, attrs)?
+}
+
+/// Encodes the DER `CertificationRequestInfo` (the TBS portion signed by the CSR key) for
+/// `request` and an arbitrary pre-encoded `SubjectPublicKeyInfo` DER `spki_der`.
+pub fn build_csr_info_der(request: CsrRequest, spki_der: [u8]) -> Vec<u8> fails { Error } {
+    if request.sans.is_empty() && request.common_name is .None {
+        fail Error.InvalidCsr { reason: "CSR must specify at least one SAN or commonName" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let info: u64 = der_open(mut out, DER_SEQUENCE)
+    // version INTEGER v1(0)
+    der_push_u64(mut out, 0)?
+    // subject Name
+    push_subject_name(mut out, request.common_name)?
+    // subjectPKInfo SubjectPublicKeyInfo
+    out.push_bytes(spki_der)
+    // attributes [0] IMPLICIT Attributes
+    if request.sans.is_empty() {
+        out.push_bytes([der_context_tag(0u8, true), 0x00u8])
+    } else {
+        push_san_extension_request(mut out, request.sans)?
+    }
+    der_close(mut out, info)?
+    out.into_vec()
+}
+
+/// Builds a complete DER-encoded PKCS#10 CSR (RFC 2986) using a custom `SubjectPublicKeyInfo`,
+/// `AlgorithmIdentifier` DER, and signing callback over `CertificationRequestInfo`.
+pub fn build_csr_with(
+    request: CsrRequest,
+    spki_der: [u8],
+    sig_alg_der: [u8],
+    sign_fn: [u8] -> Vec<u8> fails E,
+) -> Vec<u8> fails { Error, E } {
+    let tbs: Vec<u8> = build_csr_info_der(request, spki_der)?
+    let sig: Vec<u8> = sign_fn(tbs.view_of())?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tbs.len() + sig_alg_der.len() + sig.len() + 16)
+    let top: u64 = der_open(mut out, DER_SEQUENCE)
+    out.push_bytes(tbs.view_of())
+    out.push_bytes(sig_alg_der)
+    der_push_bit_string(mut out, sig.view_of())?
+    der_close(mut out, top)?
+    out.into_vec()
+}
+
+/// Builds and signs an RFC 2986 PKCS#10 CSR in DER format with a P-256 key (`ecdsa-with-SHA256`).
+pub fn build_csr_p256(request: CsrRequest, key: P256Key) -> Vec<u8> fails { Error } {
+    let spki: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+    let pub_pt: [u8; 65] = key.public_uncompressed()
+    push_p256_spki(mut spki, pub_pt)?
+
+    let sig_alg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    let alg_seq: u64 = der_open(mut sig_alg, DER_SEQUENCE)
+    der_push_oid(mut sig_alg, OID_ECDSA_WITH_SHA256)?
+    der_close(mut sig_alg, alg_seq)?
+
+    build_csr_with(request, spki.view_of(), sig_alg.view_of()) { tbs =>
+        key.sign_message_der(tbs)
+    }?
+}
+
+/// Encodes a DER-encoded PKCS#10 CSR as PEM (`-----BEGIN CERTIFICATE REQUEST-----`).
+pub fn csr_to_pem(csr_der: [u8]) -> str {
+    pem_encode("CERTIFICATE REQUEST", csr_der)
+}
+
+/// Parsed summary of a DER-encoded PKCS#10 CSR returned by [[verify_csr_p256_der]].
+@derive(Eq, Show)
+pub struct ParsedCsr {
+    /// Subject Common Name, if present in the CSR's `subject`.
+    pub common_name: Option<str>
+    /// Subject Alternative Names extracted from PKCS#9 `extensionRequest`.
+    pub sans: Vec<SanEntry>
+    /// Uncompressed 65-byte P-256 subject public key.
+    pub public_point: [u8; 65]
+}
+
+/// Parses and cryptographically verifies a DER-encoded P-256 (`ecdsa-with-SHA256`) PKCS#10 CSR.
+pub fn verify_csr_p256_der(csr_der: [u8]) -> ParsedCsr fails { Error } {
+    let r: DerReader = DerReader.new(csr_der)
+    let top: DerItem = r.expect(csr_der, DER_SEQUENCE)?
+    r.finish()?
+    let inner: DerReader = r.enter(top)?
+
+    let cri: DerItem = inner.expect(csr_der, DER_SEQUENCE)?
+    let sig_alg: DerItem = inner.expect(csr_der, DER_SEQUENCE)?
+    let sig_bits: DerItem = inner.expect(csr_der, DER_BIT_STRING)?
+    inner.finish()?
+
+    // Check signatureAlgorithm == ecdsa-with-SHA256
+    let sar: DerReader = inner.enter(sig_alg)?
+    let sa_oid: DerItem = sar.expect(csr_der, DER_OID)?
+    sar.finish()?
+    if !std.bytes.eq(sa_oid.body(csr_der), OID_ECDSA_WITH_SHA256) {
+        fail Error.InvalidCsr { reason: "CSR signature algorithm is not ecdsa-with-SHA256" }
+    }
+
+    // Parse CertificationRequestInfo
+    let cr: DerReader = inner.enter(cri)?
+    let ver_item: DerItem = cr.expect(csr_der, DER_INTEGER)?
+    let ver_bytes: [u8] = der_read_uint(csr_der, ver_item)?
+    if ver_bytes.len() != 1 || ver_bytes[0] != 0u8 {
+        fail Error.InvalidCsr { reason: "CSR version must be v1(0)" }
+    }
+    let subj_item: DerItem = cr.expect(csr_der, DER_SEQUENCE)?
+    let subj_r: DerReader = cr.enter(subj_item)?
+    let common_name: Option<str> = parse_subject_cn(csr_der, mut subj_r)?
+
+    let spki_item: DerItem = cr.expect(csr_der, DER_SEQUENCE)?
+    let spki_r: DerReader = cr.enter(spki_item)?
+    let pub_pt: [u8; 65] = parse_p256_spki(csr_der, mut spki_r)?
+
+    let sans: Vec<SanEntry> = []
+    if cr.peek(csr_der) is .Some(t) && t == der_context_tag(0u8, true) {
+        let attrs_item: DerItem = cr.next(csr_der)?
+        let attrs_r: DerReader = cr.enter(attrs_item)?
+        parse_csr_san_attrs(csr_der, mut attrs_r, mut sans)?
+    }
+    cr.finish()?
+
+    // Verify self-signature over raw CertificationRequestInfo bytes
+    let tbs: [u8] = csr_der[cri.whole_start..cri.whole_end]
+    let sig_der: [u8] = der_read_bit_string(csr_der, sig_bits)?
+    if !p256_verify_message_der(pub_pt, tbs, sig_der) {
+        fail Error.InvalidSignature { reason: "CSR self-signature verification failed" }
+    }
+
+    ParsedCsr { common_name, sans, public_point: pub_pt }
+}
+
+priv fn parse_subject_cn(src: [u8], mut r: DerReader) -> Option<str> fails { Error } {
+    let found: Option<str> = .None
+    while !r.is_done() {
+        let rdn: DerItem = r.expect(src, DER_SET)?
+        let rr: DerReader = r.enter(rdn)?
+        while !rr.is_done() {
+            let atv: DerItem = rr.expect(src, DER_SEQUENCE)?
+            let ar: DerReader = rr.enter(atv)?
+            let oid: DerItem = ar.expect(src, DER_OID)?
+            let val: DerItem = ar.next(src)?
+            ar.finish()?
+            if std.bytes.eq(oid.body(src), OID_COMMON_NAME) {
+                let s: str = try { std.bytes.to_str(val.body(src))? } catch {
+                    std.Malformed { .. } => fail Error.InvalidCsr { reason: "non-UTF-8 commonName in CSR" }
+                }
+                found = .Some(s)
+            }
+        }
+    }
+    found
+}
+
+priv fn parse_p256_spki(src: [u8], mut r: DerReader) -> [u8; 65] fails { Error } {
+    let alg: DerItem = r.expect(src, DER_SEQUENCE)?
+    let bits: DerItem = r.expect(src, DER_BIT_STRING)?
+    r.finish()?
+    let ar: DerReader = r.enter(alg)?
+    let a_oid: DerItem = ar.expect(src, DER_OID)?
+    let c_oid: DerItem = ar.expect(src, DER_OID)?
+    ar.finish()?
+    if !std.bytes.eq(a_oid.body(src), OID_EC_PUBLIC_KEY) || !std.bytes.eq(c_oid.body(src), OID_PRIME256V1) {
+        fail Error.InvalidCsr { reason: "CSR SubjectPublicKeyInfo is not EC P-256" }
+    }
+    let pt_bytes: [u8] = der_read_bit_string(src, bits)?
+    if !p256_point_valid(pt_bytes) {
+        fail Error.InvalidCsr { reason: "CSR public key is not a valid P-256 point" }
+    }
+    let out: [u8; 65] = [0u8; 65]
+    let _ = std.slice.copy_bytes(mut out, pt_bytes)
+    out
+}
+
+priv fn parse_csr_san_attrs(src: [u8], mut r: DerReader, mut sans: Vec<SanEntry>) fails { Error } {
+    while !r.is_done() {
+        let attr: DerItem = r.expect(src, DER_SEQUENCE)?
+        let ar: DerReader = r.enter(attr)?
+        let oid: DerItem = ar.expect(src, DER_OID)?
+        let vals: DerItem = ar.expect(src, DER_SET)?
+        ar.finish()?
+        if !std.bytes.eq(oid.body(src), OID_EXTENSION_REQUEST) {
+            continue
+        }
+        let vr: DerReader = ar.enter(vals)?
+        let exts: DerItem = vr.expect(src, DER_SEQUENCE)?
+        vr.finish()?
+        let er: DerReader = vr.enter(exts)?
+        while !er.is_done() {
+            let ext: DerItem = er.expect(src, DER_SEQUENCE)?
+            let xr: DerReader = er.enter(ext)?
+            let eoid: DerItem = xr.expect(src, DER_OID)?
+            if xr.peek(src) is .Some(t) && t == DER_BOOLEAN {
+                let _ = xr.next(src)?
+            }
+            let eoct: DerItem = xr.expect(src, DER_OCTET_STRING)?
+            xr.finish()?
+            if std.bytes.eq(eoid.body(src), OID_SUBJECT_ALT_NAME) {
+                let oct_r: DerReader = xr.enter(eoct)?
+                parse_general_names(src, mut oct_r, mut sans)?
+            }
+        }
+    }
+}
+
+priv fn parse_general_names(src: [u8], mut oct_r: DerReader, mut sans: Vec<SanEntry>) fails { Error } {
+    let seq: DerItem = oct_r.expect(src, DER_SEQUENCE)?
+    oct_r.finish()?
+    let gr: DerReader = oct_r.enter(seq)?
+    let dns_tag: u8 = der_context_tag(2u8, false)
+    let ip_tag: u8 = der_context_tag(7u8, false)
+    while !gr.is_done() {
+        let item: DerItem = gr.next(src)?
+        if item.tag == dns_tag {
+            let s: str = try { std.bytes.to_str(item.body(src))? } catch {
+                std.Malformed { .. } => fail Error.InvalidCsr { reason: "non-UTF-8 DNS SAN in CSR" }
+            }
+            sans.push(SanEntry.Dns(s))
+        } else if item.tag == ip_tag {
+            let b: [u8] = item.body(src)
+            if b.len() == 4 {
+                let ip4: [u8; 4] = [b[0], b[1], b[2], b[3]]
+                sans.push(SanEntry.Ip4(ip4))
+            } else if b.len() == 16 {
+                let ip6: [u8; 16] = [0u8; 16]
+                let _ = std.slice.copy_bytes(mut ip6, b)
+                sans.push(SanEntry.Ip6(ip6))
+            } else {
+                fail Error.InvalidCsr { reason: "invalid IP SAN length" }
+            }
+        }
+    }
+}

@@ -1,0 +1,59 @@
+namespace acme
+
+test "Http01FileResponder publishes and removes challenge files under webroot and blocks traversal" {
+    provide { std.sys.MemFs } {
+        let responder: Http01FileResponder = Http01FileResponder.new("/var/www/html")
+        let token: str = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"
+        let key_auth: str = "$token.thumbprint123"
+
+        responder.publish(token, key_auth)?
+        let expected_path: str = "/var/www/html/.well-known/acme-challenge/$token"
+        assert std.sys.Fs.exists(expected_path)?
+        assert std.sys.Fs.read_text(expected_path)? == key_auth
+
+        responder.remove(token)?
+        assert !std.sys.Fs.exists(expected_path)?
+
+        // Removing again is a clean no-op
+        responder.remove(token)?
+
+        // Path traversal tokens must be refused before any filesystem access
+        assert (try responder.publish("../escape", "bad")) is .Err(Error.Core(acme.core.Error.InvalidToken { .. }))
+        assert (try responder.token_path("sub/dir")) is .Err(Error.Core(acme.core.Error.InvalidToken { .. }))
+    }
+}
+
+test "Http01Store and Http01App serve exact HTTP-01 challenge responses via http.call" {
+    let store: Http01Store = Http01Store.new()
+    let token: str = "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0"
+    let key_auth: str = "$token.NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+    store.set(token, key_auth)?
+    assert store.len() == 1
+
+    let direct_ok: http.Response = http01_response_for_path(store, "/.well-known/acme-challenge/$token")
+    assert direct_ok.status == 200u16
+    assert direct_ok.content_type == "application/octet-stream"
+
+    let direct_miss: http.Response = http01_response_for_path(store, "/.well-known/acme-challenge/missing")
+    assert direct_miss.status == 404u16
+
+    // Serve through the Http01App http.App layer offline via http.call
+    let shared: std.sync.Shared<std.sync.Mutex<Http01Store>> = std.sync.Shared.new_mutex<Http01Store>(move store)
+    defer std.sync.Shared.release_mutex(move shared)
+    let app_store: std.sync.Shared<std.sync.Mutex<Http01Store>> = shared.share()
+    provide { Http01App(move app_store) } {
+        let ok_resp: http.Response = http.call(.Get, "/.well-known/acme-challenge/$token")
+        assert ok_resp.status == 200u16
+        assert ok_resp.content_type == "application/octet-stream"
+        match ok_resp.body {
+            http.Body.Bytes(data) => assert std.bytes.eq(data.view_of(), key_auth)
+            _ => assert false
+        }
+
+        let miss_resp: http.Response = http.call(.Get, "/.well-known/acme-challenge/unknown-token")
+        assert miss_resp.status == 404u16
+
+        let bad_resp: http.Response = http.call(.Get, "/.well-known/acme-challenge/bad.token")
+        assert bad_resp.status == 400u16
+    }
+}

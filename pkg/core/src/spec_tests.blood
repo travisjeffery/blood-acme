@@ -1,0 +1,234 @@
+namespace acme.core
+
+/// Abstract ACME order lifecycle state for `verify.spec` exhaustive BFS model checking.
+@derive(Copy, Eq, Hash)
+priv struct OrderModelState {
+    tracker: OrderTracker
+    authz_valid: bool
+    csr_submitted: bool
+    ever_terminal: bool
+    terminal_status: Option<OrderStatus>
+}
+
+@derive(Copy, Eq, Hash)
+priv enum OrderAction {
+    AuthorizeValid
+    AuthorizeFail
+    SubmitCsr
+    IssueCert
+    FailProcessing
+    PollSame
+}
+
+@derive(Copy)
+priv struct AcmeOrderModel {}
+
+/// Intentionally broken mutant that illegally transitions `Invalid -> Valid` on `IssueCert`,
+/// used with `verify.breaks` to prove the model invariant suite catches regressions.
+@derive(Copy)
+priv struct BrokenReanimateOrderModel {}
+
+priv fn order_action_name(a: OrderAction) -> str {
+    match a {
+        .AuthorizeValid => "authorize_valid"
+        .AuthorizeFail => "authorize_fail"
+        .SubmitCsr => "submit_csr"
+        .IssueCert => "issue_cert"
+        .FailProcessing => "fail_processing"
+        .PollSame => "poll_same"
+    }
+}
+
+priv fn acme_model_init(mut out: Vec<OrderModelState>) {
+    out.push(OrderModelState {
+        tracker: OrderTracker.new(.Pending),
+        authz_valid: false,
+        csr_submitted: false,
+        ever_terminal: false,
+        terminal_status: .None,
+    })
+}
+
+priv fn acme_model_actions(_s: OrderModelState, mut out: Vec<OrderAction>) {
+    out.push(.AuthorizeValid)
+    out.push(.AuthorizeFail)
+    out.push(.SubmitCsr)
+    out.push(.IssueCert)
+    out.push(.FailProcessing)
+    out.push(.PollSame)
+}
+
+priv fn acme_model_step(s: OrderModelState, a: OrderAction) -> Option<OrderModelState> {
+    let (next_status, next_cert, next_authz, next_csr): (OrderStatus, bool, bool, bool) = match a {
+        .AuthorizeValid => {
+            if !(s.tracker.status is .Pending) { return .None }
+            (.Ready, false, true, s.csr_submitted)
+        }
+        .AuthorizeFail => {
+            if !(s.tracker.status is .Pending) { return .None }
+            (.Invalid, false, false, s.csr_submitted)
+        }
+        .SubmitCsr => {
+            if !(s.tracker.status is .Ready) || !s.authz_valid { return .None }
+            (.Processing, false, true, true)
+        }
+        .IssueCert => {
+            if !(s.tracker.status is .Processing) || !s.csr_submitted { return .None }
+            (.Valid, true, true, true)
+        }
+        .FailProcessing => {
+            if !(s.tracker.status is .Processing) { return .None }
+            (.Invalid, false, s.authz_valid, s.csr_submitted)
+        }
+        .PollSame => (s.tracker.status, s.tracker.has_certificate, s.authz_valid, s.csr_submitted)
+    }
+    let next_tracker: OrderTracker = match (try s.tracker.advance(next_status, next_cert)) {
+        .Ok(tr) => tr
+        .Err(_) => return .None
+    }
+    let now_terminal: bool = next_tracker.status.is_terminal()
+    let term_status: Option<OrderStatus> = if s.ever_terminal {
+        s.terminal_status
+    } else if now_terminal {
+        .Some(next_tracker.status)
+    } else {
+        .None
+    }
+    .Some(OrderModelState {
+        tracker: next_tracker,
+        authz_valid: next_authz,
+        csr_submitted: next_csr,
+        ever_terminal: s.ever_terminal || now_terminal,
+        terminal_status: term_status,
+    })
+}
+
+priv fn acme_model_check(s: OrderModelState, mut broken: Vec<verify.FailureId>) {
+    // Invariant 1: certificate URL is only ever issued when status == Valid and authz + CSR completed
+    if s.tracker.has_certificate && (!(s.tracker.status is .Valid) || !s.authz_valid || !s.csr_submitted) {
+        broken.push(verify.FailureId.invariant("order", verify.FailureKind.Custom("cert-without-valid")))
+    }
+    // Invariant 2: terminal states (Valid / Invalid) are irreversible
+    if s.ever_terminal && s.terminal_status != .Some(s.tracker.status) {
+        broken.push(verify.FailureId.invariant("order", verify.FailureKind.Custom("terminal-reanimated")))
+    }
+    // Invariant 3: Processing requires valid authorizations
+    if s.tracker.status is .Processing && !s.authz_valid {
+        broken.push(verify.FailureId.invariant("order", verify.FailureKind.Custom("processing-without-authz")))
+    }
+}
+
+impl verify.Named<OrderAction> for AcmeOrderModel {
+    fn action_name(_m: Self, a: OrderAction) -> str { order_action_name(a) }
+}
+
+impl verify.Model<OrderModelState, OrderAction> for AcmeOrderModel {
+    fn init(_m: Self, mut out: Vec<OrderModelState>) { acme_model_init(mut out) }
+    fn actions(_m: Self, s: OrderModelState, mut out: Vec<OrderAction>) { acme_model_actions(s, mut out) }
+    fn step(_m: Self, s: OrderModelState, a: OrderAction) -> Option<OrderModelState> { acme_model_step(s, a) }
+    fn check(_m: Self, s: OrderModelState, mut broken: Vec<verify.FailureId>) { acme_model_check(s, mut broken) }
+}
+
+impl verify.Named<OrderAction> for BrokenReanimateOrderModel {
+    fn action_name(_m: Self, a: OrderAction) -> str { order_action_name(a) }
+}
+
+impl verify.Model<OrderModelState, OrderAction> for BrokenReanimateOrderModel {
+    fn init(_m: Self, mut out: Vec<OrderModelState>) { acme_model_init(mut out) }
+    fn actions(_m: Self, s: OrderModelState, mut out: Vec<OrderAction>) { acme_model_actions(s, mut out) }
+    fn step(_m: Self, s: OrderModelState, a: OrderAction) -> Option<OrderModelState> {
+        if a is .IssueCert && s.tracker.status is .Invalid {
+            // Planted bug: reanimates an Invalid order directly to Valid with a certificate.
+            return .Some(OrderModelState {
+                tracker: OrderTracker { status: .Valid, has_certificate: true },
+                authz_valid: true,
+                csr_submitted: true,
+                ever_terminal: s.ever_terminal,
+                terminal_status: s.terminal_status,
+            })
+        }
+        acme_model_step(s, a)
+    }
+    fn check(_m: Self, s: OrderModelState, mut broken: Vec<verify.FailureId>) { acme_model_check(s, mut broken) }
+}
+
+test "verify.spec proves ACME order state machine invariants and mutation gate catches illegal reanimation" {
+    let sp = verify.spec<AcmeOrderModel, OrderModelState, OrderAction>(AcmeOrderModel {})
+    let explored = sp.try_explore(.{ name: "acme_order_lifecycle", deadlock: true })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() >= 5
+
+    let mutant = verify.spec<BrokenReanimateOrderModel, OrderModelState, OrderAction>(BrokenReanimateOrderModel {})
+        .try_explore(.{ name: "acme_order_mutant", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks(
+            "reanimate_invalid_order",
+            mutant,
+            op: .Some("order"),
+            kind: .Some(.Custom("terminal-reanimated")),
+        ),
+    ])
+}
+
+test "verify.property base64url round-trips arbitrary byte slices cleanly" {
+    verify.property(seed: 8555, trials: 150) { mut t =>
+        let raw: Vec<u8> = t.bytes(128)
+        let enc: str = base64url_encode(raw.view_of())
+        let dec: Result<Vec<u8>, Error> = try { .Ok(base64url_decode(enc)?) } catch { e => .Err(e) }
+        match dec {
+            .Ok(back) => is_valid_base64url(enc) && back == raw
+            .Err(_) => false
+        }
+    }
+}
+
+test "verify.property DER unsigned integer round-trips canonical magnitude bytes" {
+    verify.property(seed: 7638, trials: 150) { mut t =>
+        let raw: Vec<u8> = t.bytes(40)
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let ok: Result<bool, Error> = try {
+            der_push_uint(mut out, raw.view_of())?
+            let r: DerReader = DerReader.new(out.view_of())
+            let item: DerItem = r.expect(out.view_of(), DER_INTEGER)?
+            r.finish()?
+            let decoded: [u8] = der_read_uint(out.view_of(), item)?
+            // Expected canonical trimmed magnitude
+            let at: u64 = 0
+            while at + 1 < raw.len() && raw[at] == 0u8 { at += 1 }
+            let want: [u8] = if raw.is_empty() { [0u8] } else { raw.view_of()[at..raw.len()] }
+            .Ok(std.bytes.eq(decoded, want))
+        } catch {
+            e => .Err(e)
+        }
+        ok is .Ok(true)
+    }
+}
+
+test "verify.property PEM encode and decode round-trip arbitrary DER payloads" {
+    verify.property(seed: 7468, trials: 100) { mut t =>
+        let der: Vec<u8> = t.bytes(200)
+        let pem: str = pem_encode("CERTIFICATE", der.view_of())
+        let dec: Result<PemBlock, Error> = try { .Ok(pem_decode(pem, "CERTIFICATE")?) } catch { e => .Err(e) }
+        match dec {
+            .Ok(blk) => blk.label == "CERTIFICATE" && blk.der == der
+            .Err(_) => false
+        }
+    }
+}
+
+test "verify.property ECDSA raw and DER signature codecs round-trip arbitrary 64-byte pairs" {
+    verify.property(seed: 6979, trials: 150) { mut t =>
+        let sig: [u8; 64] = [0u8; 64]
+        for i in 0u64..64u64 {
+            sig[i] = t.pick(256).to_u8()
+        }
+        let ok: Result<bool, Error> = try {
+            let der: Vec<u8> = ecdsa_raw_to_der(sig)?
+            let back: [u8; 64] = ecdsa_der_to_raw(der.view_of())?
+            .Ok(std.bytes.eq(back, sig))
+        } catch {
+            e => .Err(e)
+        }
+        ok is .Ok(true)
+    }
+}

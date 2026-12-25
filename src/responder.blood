@@ -1,0 +1,127 @@
+namespace acme
+
+/// Filesystem-backed HTTP-01 challenge responder that publishes key authorizations under
+/// `<webroot>/.well-known/acme-challenge/<token>`.
+///
+/// Validates every token strictly per RFC 8555 §8.3 before touching the filesystem to prevent
+/// path traversal.
+@derive(Eq, Show)
+pub struct Http01FileResponder {
+    /// Webroot directory served over port 80.
+    pub webroot: str
+}
+
+/// Creates a new [[Http01FileResponder]] rooted at `webroot`.
+pub fn Http01FileResponder.new(webroot: str) -> Http01FileResponder {
+    Http01FileResponder { webroot: webroot.clone() }
+}
+
+/// Computes the filesystem path `<webroot>/.well-known/acme-challenge/<token>` after strictly
+/// validating `token`.
+pub fn Http01FileResponder.token_path(r: Http01FileResponder, token: str) -> str fails { Error } {
+    try {
+        acme.core.validate_challenge_token(token)?
+    } catch {
+        e => fail wrap_core(e)
+    }
+    let dir: str = std.path.join(std.path.join(r.webroot, ".well-known"), "acme-challenge")
+    std.path.join(dir, token)
+}
+
+/// Publishes `key_auth` for `token`, creating `.well-known/acme-challenge/` if needed.
+pub fn Http01FileResponder.publish(r: Http01FileResponder, token: str, key_auth: str) needs { std.sys.Fs } fails { Error } {
+    let file_path: str = r.token_path(token)?
+    let dir: str = std.path.join(std.path.join(r.webroot, ".well-known"), "acme-challenge")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(file_path, key_auth)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+/// Removes the published HTTP-01 challenge file for `token`.
+pub fn Http01FileResponder.remove(r: Http01FileResponder, token: str) needs { std.sys.Fs } fails { Error } {
+    let file_path: str = r.token_path(token)?
+    try {
+        if std.sys.Fs.exists(file_path)? {
+            std.sys.Fs.remove(file_path)?
+        }
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+/// Pure in-memory HTTP-01 challenge table mapping validated tokens to key authorizations.
+pub struct Http01Store {
+    priv entries: Map<str, str>
+}
+
+/// Creates an empty [[Http01Store]].
+pub fn Http01Store.new() -> Http01Store {
+    Http01Store { entries: Map.new() }
+}
+
+/// Registers `(token, key_auth)` after validating `token` per RFC 8555 §8.3.
+pub fn Http01Store.set(mut s: Http01Store, token: str, key_auth: str) fails { Error } {
+    try {
+        acme.core.validate_challenge_token(token)?
+    } catch {
+        e => fail wrap_core(e)
+    }
+    s.entries.insert(token.clone(), key_auth.clone())
+}
+
+/// Removes `token` from the store, returning `true` if it was present.
+pub fn Http01Store.remove(mut s: Http01Store, token: str) -> bool {
+    s.entries.remove(token) is .Some(_)
+}
+
+/// Looks up the key authorization for `token`.
+pub fn Http01Store.get(s: Http01Store, token: str) -> Option<str> {
+    s.entries.lookup(token)
+}
+
+/// Number of active HTTP-01 challenges stored.
+pub fn Http01Store.len(s: Http01Store) -> u64 {
+    s.entries.len()
+}
+
+/// Answers an incoming HTTP-01 request path against `store`.
+///
+/// Returns `200 OK` with `Content-Type: application/octet-stream` and the exact key authorization
+/// body when the path matches `/.well-known/acme-challenge/<token>` and `token` is registered,
+/// or `404 Not Found` otherwise.
+pub fn http01_response_for_path(store: Http01Store, path: str) -> http.Response {
+    let .Some(token) = acme.core.http01_extract_token(path) else {
+        return http.Response.text(404u16, "not found")
+    }
+    let .Some(key_auth) = store.get(token) else {
+        return http.Response.text(404u16, "not found")
+    }
+    http.Response.bytes(200u16, std.bytes.of_str(key_auth))
+}
+
+/// `http.App` layer serving `GET /.well-known/acme-challenge/{token}` directly from a shared
+/// [[Http01Store]] (usable with `http.serve` or tested offline via `http.call`).
+pub layer Http01App(move store: std.sync.Shared<std.sync.Mutex<Http01Store>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/.well-known/acme-challenge/{token}", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let .Some(token) = req.param(0) else {
+            return http.Response.text(404u16, "not found")
+        }
+        let valid: bool = (try acme.core.validate_challenge_token(token)) is .Ok(_)
+        if !valid {
+            return http.Response.text(400u16, "invalid challenge token")
+        }
+        let found: Option<str> = std.sync.Shared.with_mutex(store) { s => s.get(token) }
+        match found {
+            .Some(key_auth) => http.Response.bytes(200u16, std.bytes.of_str(key_auth))
+            .None => http.Response.text(404u16, "not found")
+        }
+    }
+}

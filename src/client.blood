@@ -1,0 +1,529 @@
+namespace acme
+
+/// Configuration for [[Client]].
+///
+/// Defaults to Let's Encrypt staging ([[LETS_ENCRYPT_STAGING_URL]]) to prevent accidental
+/// production rate-limit exhaustion during development.
+@derive(Eq, Show)
+pub struct ClientConfig {
+    /// ACME v2 directory URL (defaults to Let's Encrypt staging).
+    pub directory_url: str = LETS_ENCRYPT_STAGING_URL
+    /// Maximum automatic retries when the server rejects a request with `badNonce`.
+    pub max_bad_nonce_retries: u64 = 3
+    /// Maximum polling iterations for [[Client.poll_authorization]] and [[Client.poll_order]].
+    pub max_poll_attempts: u64 = 30
+    /// Fallback delay in seconds between polls when the server omits `Retry-After`.
+    pub default_poll_interval_seconds: u64 = 2
+    /// Upper clamp on `Retry-After` wait seconds per poll step.
+    pub max_poll_interval_seconds: u64 = 30
+    /// `User-Agent` header sent on all ACME HTTP requests.
+    pub user_agent: str = "blood-acme/0.1.0"
+    /// Per-request HTTP timeouts.
+    pub timeout: http.ClientTimeout = http.ClientTimeout.default()
+}
+
+/// Returns the default [[ClientConfig]] pointing at Let's Encrypt staging.
+pub fn ClientConfig.default() -> ClientConfig {
+    ClientConfig {}
+}
+
+/// Returns a [[ClientConfig]] targeting `directory_url`.
+pub fn ClientConfig.with_directory_url(move cfg: ClientConfig, directory_url: str) -> ClientConfig {
+    ClientConfig { directory_url: directory_url.clone(), ..cfg }
+}
+
+/// Returns a [[ClientConfig]] with custom polling limits.
+pub fn ClientConfig.with_polling(
+    move cfg: ClientConfig,
+    max_attempts: u64,
+    default_interval_seconds: u64,
+    max_interval_seconds: u64,
+) -> ClientConfig {
+    ClientConfig {
+        max_poll_attempts: max_attempts,
+        default_poll_interval_seconds: default_interval_seconds,
+        max_poll_interval_seconds: max_interval_seconds,
+        ..cfg
+    }
+}
+
+/// Stateful ACME v2 (RFC 8555) client managing directory discovery, anti-replay nonces,
+/// ES256 JWS request signing, `badNonce` retries, order/authorization polling, CSR finalization,
+/// certificate download, and revocation.
+pub struct Client {
+    priv config: ClientConfig
+    priv account_key: acme.core.P256Key
+    priv directory: Option<acme.core.Directory>
+    priv nonce: Option<str>
+    priv account_url: Option<str>
+}
+
+/// Creates a new ACME [[Client]] configured with `config` and `account_key`.
+pub fn Client.new(move config: ClientConfig, account_key: acme.core.P256Key) -> Client {
+    Client {
+        config,
+        account_key: account_key.clone(),
+        directory: .None,
+        nonce: .None,
+        account_url: .None,
+    }
+}
+
+/// Creates a [[Client]] pre-populated with an existing registered `account_url` (`kid`).
+pub fn Client.with_account_url(move config: ClientConfig, account_key: acme.core.P256Key, account_url: str) -> Client {
+    Client {
+        config,
+        account_key: account_key.clone(),
+        directory: .None,
+        nonce: .None,
+        account_url: .Some(account_url.clone()),
+    }
+}
+
+/// Returns the currently cached directory, if already fetched.
+pub fn Client.directory(c: Client) -> Option<acme.core.Directory> {
+    c.directory.clone()
+}
+
+/// Returns the registered account URL (`kid`), if known.
+pub fn Client.account_url(c: Client) -> Option<str> {
+    c.account_url.clone()
+}
+
+/// Returns the cached anti-replay nonce, if any.
+pub fn Client.cached_nonce(c: Client) -> Option<str> {
+    c.nonce.clone()
+}
+
+/// Computes the RFC 8555 §8.1 key authorization string for `token` using this client's account key.
+pub fn Client.key_authorization(c: Client, token: str) -> str fails { Error } {
+    try {
+        acme.core.key_authorization_p256(token, c.account_key)?
+    } catch {
+        e => fail wrap_core(e)
+    }
+}
+
+/// Computes the RFC 8555 §8.4 DNS-01 TXT value for `token` using this client's account key.
+pub fn Client.dns01_value(c: Client, token: str) -> str fails { Error } {
+    try {
+        acme.core.dns01_digest_p256(token, c.account_key)?
+    } catch {
+        e => fail wrap_core(e)
+    }
+}
+
+/// Erases the client's in-memory account key scalar via volatile stores.
+pub fn Client.wipe(mut c: Client) {
+    c.account_key.wipe()
+}
+
+/// Fetches (and caches) the ACME server directory from `config.directory_url` (RFC 8555 §7.1.1).
+pub fn Client.fetch_directory(mut c: Client) -> acme.core.Directory needs { http.Client } fails { Error } {
+    let req: http.ClientRequest = build_base_request(http.ClientRequest.get(c.config.directory_url), c.config)?
+    let resp: http.ClientResponse = execute_http(req)?
+    capture_nonce(mut c, resp)
+    check_acme_status(resp)?
+    let dir: acme.core.Directory = try {
+        acme.core.parse_directory(resp.bytes())?
+    } catch {
+        e => fail wrap_core(e)
+    }
+    c.directory = .Some(dir.clone())
+    dir
+}
+
+/// Ensures the directory has been fetched and returns a copy.
+priv fn ensure_directory(mut c: Client) -> acme.core.Directory needs { http.Client } fails { Error } {
+    match c.directory {
+        .Some(d) => d.clone()
+        .None => c.fetch_directory()?
+    }
+}
+
+/// Requests a fresh anti-replay nonce via `HEAD newNonce` (RFC 8555 §7.2).
+pub fn Client.fetch_nonce(mut c: Client) -> str needs { http.Client } fails { Error } {
+    let dir: acme.core.Directory = ensure_directory(mut c)?
+    let req: http.ClientRequest = build_base_request(http.ClientRequest.head(dir.new_nonce), c.config)?
+    let resp: http.ClientResponse = execute_http(req)?
+    check_acme_status(resp)?
+    let .Some(nonce) = resp.header("Replay-Nonce") else {
+        fail Error.MissingHeader { name: "Replay-Nonce" }
+    }
+    if nonce.is_empty() {
+        fail Error.MissingHeader { name: "Replay-Nonce" }
+    }
+    c.nonce = .Some(nonce.clone())
+    nonce
+}
+
+/// Pops the cached nonce or fetches a fresh one via [[Client.fetch_nonce]].
+priv fn take_nonce(mut c: Client) -> str needs { http.Client } fails { Error } {
+    let prev: Option<str> = std.mem.replace(mut c.nonce, .None)
+    match prev {
+        .Some(n) => if !n.is_empty() { n } else { c.fetch_nonce()? }
+        .None => c.fetch_nonce()?
+    }
+}
+
+/// Registers a new account or retrieves an existing one via `POST newAccount` (RFC 8555 §7.3).
+///
+/// Stores the returned `Location` header as the client's `account_url` (`kid`) for subsequent
+/// authenticated requests.
+pub fn Client.register_account(
+    mut c: Client,
+    options: acme.core.AccountOptions,
+) -> acme.core.Account needs { http.Client } fails { Error } {
+    let dir: acme.core.Directory = ensure_directory(mut c)?
+    let payload: str = acme.core.encode_new_account_payload(options)
+    let resp: http.ClientResponse = post_signed(mut c, dir.new_account, std.bytes.of_str(payload), true, .None)?
+    let .Some(loc) = resp.header("Location") else {
+        fail Error.MissingHeader { name: "Location" }
+    }
+    if loc.is_empty() {
+        fail Error.MissingHeader { name: "Location" }
+    }
+    let acct: acme.core.Account = try {
+        acme.core.parse_account(resp.bytes(), loc)?
+    } catch {
+        e => fail wrap_core(e)
+    }
+    c.account_url = .Some(loc)
+    acct
+}
+
+/// Submits a new certificate order for `identifiers` via `POST newOrder` (RFC 8555 §7.4).
+pub fn Client.new_order(mut c: Client, identifiers: Vec<acme.core.Identifier>) -> acme.core.Order needs { http.Client } fails { Error } {
+    let dir: acme.core.Directory = ensure_directory(mut c)?
+    let payload: str = try {
+        acme.core.encode_new_order_payload(identifiers)?
+    } catch {
+        e => fail wrap_core(e)
+    }
+    let resp: http.ClientResponse = post_signed(mut c, dir.new_order, std.bytes.of_str(payload), false, .None)?
+    let order_url: str = resp.header("Location") ?? ""
+    try {
+        acme.core.parse_order(resp.bytes(), order_url)?
+    } catch {
+        e => fail wrap_core(e)
+    }
+}
+
+/// Fetches the current state of an order via POST-as-GET (RFC 8555 §6.3, §7.4).
+pub fn Client.get_order(mut c: Client, order_url: str) -> acme.core.Order needs { http.Client } fails { Error } {
+    let resp: http.ClientResponse = post_signed(mut c, order_url, [], false, .None)?
+    try {
+        acme.core.parse_order(resp.bytes(), order_url)?
+    } catch {
+        e => fail wrap_core(e)
+    }
+}
+
+/// Fetches an authorization object via POST-as-GET (RFC 8555 §6.3, §7.5).
+pub fn Client.get_authorization(mut c: Client, authz_url: str) -> acme.core.Authorization needs { http.Client } fails { Error } {
+    let resp: http.ClientResponse = post_signed(mut c, authz_url, [], false, .None)?
+    try {
+        acme.core.parse_authorization(resp.bytes())?
+    } catch {
+        e => fail wrap_core(e)
+    }
+}
+
+/// Notifies the ACME server that the client is ready for challenge validation by POSTing `{}` to
+/// `challenge_url` (RFC 8555 §7.5.1).
+pub fn Client.respond_challenge(mut c: Client, challenge_url: str) -> acme.core.Challenge needs { http.Client } fails { Error } {
+    let resp: http.ClientResponse = post_signed(mut c, challenge_url, std.bytes.of_str("{}"), false, .None)?
+    try {
+        acme.core.parse_challenge(resp.bytes())?
+    } catch {
+        e => fail wrap_core(e)
+    }
+}
+
+/// Polls an authorization until it reaches `valid` (or fails on `invalid`/`deactivated`/`expired`/`revoked`),
+/// honoring `Retry-After` headers and [[ClientConfig.max_poll_attempts]].
+pub fn Client.poll_authorization(
+    mut c: Client,
+    authz_url: str,
+) -> acme.core.Authorization needs { http.Client, std.sys.Clock } fails { Error } {
+    let prev_status: Option<acme.core.AuthorizationStatus> = .None
+    for _ in 0u64..c.config.max_poll_attempts {
+        let resp: http.ClientResponse = post_signed(mut c, authz_url, [], false, .None)?
+        let authz: acme.core.Authorization = try {
+            acme.core.parse_authorization(resp.bytes())?
+        } catch {
+            e => fail wrap_core(e)
+        }
+        if prev_status is .Some(prev) {
+            if !acme.core.authorization_transition_valid(prev, authz.status) {
+                fail wrap_core(acme.core.Error.InvalidStateTransition {
+                    from: "$prev",
+                    to: "${authz.status}",
+                })
+            }
+        }
+        prev_status = .Some(authz.status)
+        if authz.status is .Valid {
+            return authz
+        }
+        if authz.status.is_poll_terminal() {
+            fail Error.OrderFailed {
+                status: "${authz.status}",
+                detail: "authorization for ${authz.identifier.value} failed with status ${authz.status}",
+            }
+        }
+        sleep_retry_after(c.config, resp)
+    }
+    fail Error.PollTimeout { url: authz_url.clone(), attempts: c.config.max_poll_attempts }
+}
+
+/// Submits a DER-encoded PKCS#10 CSR to an order's `finalize` URL (RFC 8555 §7.4).
+pub fn Client.finalize_order(
+    mut c: Client,
+    finalize_url: str,
+    csr_der: [u8],
+    order_url: str = "",
+) -> acme.core.Order needs { http.Client } fails { Error } {
+    let payload: str = try {
+        acme.core.encode_finalize_payload(csr_der)?
+    } catch {
+        e => fail wrap_core(e)
+    }
+    let resp: http.ClientResponse = post_signed(mut c, finalize_url, std.bytes.of_str(payload), false, .None)?
+    let resolved_url: str = if !order_url.is_empty() { order_url.clone() } else { resp.header("Location") ?? "" }
+    try {
+        acme.core.parse_order(resp.bytes(), resolved_url)?
+    } catch {
+        e => fail wrap_core(e)
+    }
+}
+
+/// Polls an order until it reaches `ready` or `valid` (failing on `invalid` or timeout),
+/// honoring `Retry-After` headers and [[ClientConfig.max_poll_attempts]].
+///
+/// Set `wait_for_valid: true` after calling [[Client.finalize_order]] to wait until `valid` and a
+/// certificate URL are available; set `wait_for_valid: false` before finalizing to stop at `ready`.
+pub fn Client.poll_order(
+    mut c: Client,
+    order_url: str,
+    wait_for_valid: bool = true,
+) -> acme.core.Order needs { http.Client, std.sys.Clock } fails { Error } {
+    let prev_status: Option<acme.core.OrderStatus> = .None
+    for _ in 0u64..c.config.max_poll_attempts {
+        let resp: http.ClientResponse = post_signed(mut c, order_url, [], false, .None)?
+        let order: acme.core.Order = try {
+            acme.core.parse_order(resp.bytes(), order_url)?
+        } catch {
+            e => fail wrap_core(e)
+        }
+        if prev_status is .Some(prev) {
+            if !acme.core.order_transition_valid(prev, order.status) {
+                fail wrap_core(acme.core.Error.InvalidStateTransition {
+                    from: "$prev",
+                    to: "${order.status}",
+                })
+            }
+        }
+        prev_status = .Some(order.status)
+        if order.status is .Valid {
+            return order
+        }
+        if !wait_for_valid && order.status is .Ready {
+            return order
+        }
+        if order.status is .Invalid {
+            let detail: str = match order.error {
+                .Some(p) => if !p.detail.is_empty() { p.detail.clone() } else { p.r#type.clone() }
+                .None => "order transitioned to invalid"
+            }
+            fail Error.OrderFailed { status: "invalid", detail }
+        }
+        sleep_retry_after(c.config, resp)
+    }
+    fail Error.PollTimeout { url: order_url.clone(), attempts: c.config.max_poll_attempts }
+}
+
+/// Downloads the issued PEM certificate chain from `certificate_url` via POST-as-GET
+/// (`Accept: application/pem-certificate-chain`, RFC 8555 §7.4.2).
+pub fn Client.download_certificate(mut c: Client, certificate_url: str) -> str needs { http.Client } fails { Error } {
+    let resp: http.ClientResponse = post_signed(
+        mut c,
+        certificate_url,
+        [],
+        false,
+        .Some("application/pem-certificate-chain"),
+    )?
+    let pem: str = try {
+        resp.text()?
+    } catch {
+        e => fail wrap_http(e)
+    }
+    // Validate that at least one CERTIFICATE PEM block was returned
+    let _ = try {
+        acme.core.pem_decode(pem, "CERTIFICATE")?
+    } catch {
+        e => fail wrap_core(e)
+    }
+    pem
+}
+
+/// Revokes a DER-encoded certificate via `POST revokeCert` (RFC 8555 §7.6).
+pub fn Client.revoke_certificate(
+    mut c: Client,
+    cert_der: [u8],
+    reason: Option<acme.core.RevocationReason> = .None,
+) needs { http.Client } fails { Error } {
+    let dir: acme.core.Directory = ensure_directory(mut c)?
+    let .Some(revoke_url) = dir.revoke_cert else {
+        fail Error.UnsupportedOperation { operation: "revokeCert" }
+    }
+    let payload: str = try {
+        acme.core.encode_revoke_cert_payload(cert_der, reason)?
+    } catch {
+        e => fail wrap_core(e)
+    }
+    let _ = post_signed(mut c, revoke_url, std.bytes.of_str(payload), false, .None)?
+}
+
+/// Signs and POSTs an ACME JWS request with automatic `badNonce` retry per RFC 8555 §6.5.
+priv fn post_signed(
+    mut c: Client,
+    url: str,
+    payload: Vec<u8>,
+    use_jwk: bool,
+    accept: Option<str>,
+) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let max_attempts: u64 = c.config.max_bad_nonce_retries + 1
+    for _ in 0u64..max_attempts {
+        let nonce: str = take_nonce(mut c)?
+        let jws: acme.core.FlattenedJws = if use_jwk {
+            try {
+                acme.core.sign_jws_jwk(c.account_key, nonce, url, payload.view_of())?
+            } catch {
+                e => fail wrap_core(e)
+            }
+        } else {
+            let .Some(kid) = c.account_url else {
+                fail Error.InvalidState { reason: "account_url (kid) is not set; call register_account first" }
+            }
+            try {
+                acme.core.sign_jws_kid(c.account_key, kid, nonce, url, payload.view_of())?
+            } catch {
+                e => fail wrap_core(e)
+            }
+        }
+        let body_json: str = jws.to_json()
+        let req0: http.ClientRequest = http.ClientRequest.post(url)
+            .with_bytes_body(std.bytes.of_str(body_json))
+        let req1: http.ClientRequest = build_base_request(move req0, c.config)?
+        let req2: http.ClientRequest = try {
+            req1.with_header("Content-Type", "application/jose+json")?
+        } catch {
+            e => fail Error.Http { detail: "invalid Content-Type header: $e" }
+        }
+        let req3: http.ClientRequest = match accept {
+            .Some(acc) => try {
+                req2.with_header("Accept", acc)?
+            } catch {
+                e => fail Error.Http { detail: "invalid Accept header: $e" }
+            }
+            .None => req2
+        }
+        let resp: http.ClientResponse = execute_http(req3)?
+        capture_nonce(mut c, resp)
+
+        if resp.is_ok() {
+            return resp
+        }
+        if is_problem_response(resp) {
+            let prob: Result<acme.core.Problem, acme.core.Error> = try {
+                .Ok(acme.core.parse_problem(resp.bytes())?)
+            } catch {
+                e => .Err(e)
+            }
+            if prob is .Ok(p) {
+                if p.is_bad_nonce() {
+                    continue
+                }
+                fail Error.Problem { status: resp.status, problem: p }
+            }
+        }
+        let body_str: str = std.text.from_utf8_lossy(resp.bytes())
+        fail Error.UnexpectedStatus { status: resp.status, body: body_str }
+    }
+    fail Error.NonceExhausted { attempts: max_attempts }
+}
+
+priv fn build_base_request(move req: http.ClientRequest, cfg: ClientConfig) -> http.ClientRequest fails { Error } {
+    let r1: http.ClientRequest = req.with_timeout(cfg.timeout)
+    try {
+        r1.with_header("User-Agent", cfg.user_agent)?
+    } catch {
+        e => fail Error.Http { detail: "invalid User-Agent header: $e" }
+    }
+}
+
+priv fn execute_http(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { Error } {
+    try {
+        http.Client.execute(req)?
+    } catch {
+        e => fail wrap_http(e)
+    }
+}
+
+priv fn capture_nonce(mut c: Client, resp: http.ClientResponse) {
+    if resp.header("Replay-Nonce") is .Some(n) && !n.is_empty() {
+        c.nonce = .Some(n)
+    }
+}
+
+priv fn is_problem_response(resp: http.ClientResponse) -> bool {
+    let ct: str = resp.header("Content-Type") ?? ""
+    ct.starts_with("application/problem+json")
+}
+
+priv fn check_acme_status(resp: http.ClientResponse) fails { Error } {
+    if resp.is_ok() { return }
+    if is_problem_response(resp) {
+        let prob: Result<acme.core.Problem, acme.core.Error> = try {
+            .Ok(acme.core.parse_problem(resp.bytes())?)
+        } catch {
+            e => .Err(e)
+        }
+        if prob is .Ok(p) {
+            fail Error.Problem { status: resp.status, problem: p }
+        }
+    }
+    fail Error.UnexpectedStatus {
+        status: resp.status,
+        body: std.text.from_utf8_lossy(resp.bytes()),
+    }
+}
+
+priv fn sleep_retry_after(cfg: ClientConfig, resp: http.ClientResponse) needs { std.sys.Clock } {
+    let wait_s: u64 = match resp.header("Retry-After") {
+        .Some(raw) => {
+            let parsed: Result<acme.core.RetryAfter, acme.core.Error> = try {
+                .Ok(acme.core.parse_retry_after(raw)?)
+            } catch {
+                e => .Err(e)
+            }
+            match parsed {
+                .Ok(ra) => {
+                    let now_s: i64 = std.time.wall_ns() / 1_000_000_000
+                    ra.wait_seconds(now_s)
+                }
+                .Err(_) => cfg.default_poll_interval_seconds
+            }
+        }
+        .None => cfg.default_poll_interval_seconds
+    }
+    let clamped: u64 = if wait_s > cfg.max_poll_interval_seconds {
+        cfg.max_poll_interval_seconds
+    } else {
+        wait_s
+    }
+    if clamped > 0 {
+        std.time.sleep(std.time.seconds(clamped.to_i64()))
+    }
+}

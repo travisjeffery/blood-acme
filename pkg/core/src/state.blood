@@ -1,0 +1,78 @@
+namespace acme.core
+
+/// Returns whether transitioning an ACME order from `from` to `to` is legal per RFC 8555 §7.1.6.
+///
+/// Order lifecycle:
+/// `pending` -> `ready` | `invalid` | `pending`
+/// `ready` -> `processing` | `valid` | `invalid` | `ready`
+/// `processing` -> `valid` | `invalid` | `processing`
+/// `valid` -> `valid` (terminal)
+/// `invalid` -> `invalid` (terminal)
+pub fn order_transition_valid(from: OrderStatus, to: OrderStatus) -> bool {
+    if from == to { return true }
+    match from {
+        .Pending => to is .Ready | .Invalid
+        .Ready => to is .Processing | .Valid | .Invalid
+        .Processing => to is .Valid | .Invalid
+        .Valid => false
+        .Invalid => false
+    }
+}
+
+/// Returns whether an [[OrderStatus]] is terminal (`valid` or `invalid`).
+pub fn OrderStatus.is_terminal(s: OrderStatus) -> bool {
+    s is .Valid | .Invalid
+}
+
+/// Returns whether transitioning an ACME authorization from `from` to `to` is legal per
+/// RFC 8555 §7.1.6.
+pub fn authorization_transition_valid(from: AuthorizationStatus, to: AuthorizationStatus) -> bool {
+    if from == to { return true }
+    match from {
+        .Pending => to is .Valid | .Invalid | .Expired | .Deactivated
+        .Valid => to is .Deactivated | .Expired | .Revoked
+        .Invalid | .Deactivated | .Expired | .Revoked => false
+    }
+}
+
+/// Returns whether an [[AuthorizationStatus]] is terminal for polling (anything other than
+/// `pending`).
+pub fn AuthorizationStatus.is_poll_terminal(s: AuthorizationStatus) -> bool {
+    !(s is .Pending)
+}
+
+/// Returns whether transitioning an ACME challenge from `from` to `to` is legal per
+/// RFC 8555 §7.1.6.
+pub fn challenge_transition_valid(from: ChallengeStatus, to: ChallengeStatus) -> bool {
+    if from == to { return true }
+    match from {
+        .Pending => to is .Processing | .Valid | .Invalid
+        .Processing => to is .Valid | .Invalid
+        .Valid | .Invalid => false
+    }
+}
+
+/// Pure RFC 8555 §7.1.6 order lifecycle state tracker enforcing valid transitions.
+@derive(Copy, Eq, Hash, Show)
+pub struct OrderTracker {
+    /// Current order status.
+    pub status: OrderStatus
+    /// Whether the order has a certificate URL issued (only permitted when `status == .Valid`).
+    pub has_certificate: bool
+}
+
+/// Creates a new [[OrderTracker]] starting in `initial` status.
+pub fn OrderTracker.new(initial: OrderStatus = .Pending) -> OrderTracker {
+    OrderTracker { status: initial, has_certificate: false }
+}
+
+/// Advances `tracker` to `next`, failing [[Error.InvalidStateTransition]] on illegal transitions.
+pub fn OrderTracker.advance(tracker: OrderTracker, next: OrderStatus, has_certificate: bool = false) -> OrderTracker fails { Error } {
+    if !order_transition_valid(tracker.status, next) {
+        fail Error.InvalidStateTransition { from: "${tracker.status}", to: "$next" }
+    }
+    if has_certificate && !(next is .Valid) {
+        fail Error.InvalidStateTransition { from: "${tracker.status}", to: "$next (certificate before valid)" }
+    }
+    OrderTracker { status: next, has_certificate }
+}

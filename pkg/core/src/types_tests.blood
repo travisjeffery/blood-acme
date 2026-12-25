@@ -1,0 +1,147 @@
+namespace acme.core
+
+test "parse_directory decodes RFC 8555 Section 7.1.1 directory with meta" {
+    let raw: str = r#"{
+        "newNonce": "https://example.com/acme/new-nonce",
+        "newAccount": "https://example.com/acme/new-account",
+        "newOrder": "https://example.com/acme/new-order",
+        "newAuthz": "https://example.com/acme/new-authz",
+        "revokeCert": "https://example.com/acme/revoke-cert",
+        "keyChange": "https://example.com/acme/key-change",
+        "meta": {
+            "termsOfService": "https://example.com/acme/terms/2017-5-30",
+            "website": "https://www.example.com/",
+            "caaIdentities": ["example.com"],
+            "externalAccountRequired": false
+        }
+    }"#
+    let dir: Directory = parse_directory(raw)?
+    assert dir.new_nonce == "https://example.com/acme/new-nonce"
+    assert dir.new_account == "https://example.com/acme/new-account"
+    assert dir.new_order == "https://example.com/acme/new-order"
+    assert dir.new_authz == .Some("https://example.com/acme/new-authz")
+    assert dir.revoke_cert == .Some("https://example.com/acme/revoke-cert")
+    assert dir.key_change == .Some("https://example.com/acme/key-change")
+    let .Some(meta) = dir.meta else { assert false; return }
+    assert meta.terms_of_service == .Some("https://example.com/acme/terms/2017-5-30")
+    assert meta.caa_identities == ["example.com"]
+    assert !meta.external_account_required
+}
+
+test "parse_order, parse_authorization, and parse_challenge decode RFC 8555 examples" {
+    let order_json: str = r#"{
+        "status": "pending",
+        "expires": "2016-01-05T14:09:07.99Z",
+        "identifiers": [
+            { "type": "dns", "value": "www.example.org" },
+            { "type": "dns", "value": "example.org" }
+        ],
+        "authorizations": [
+            "https://example.com/acme/authz/PAniVnsZcis",
+            "https://example.com/acme/authz/r4HqLzrSrpI"
+        ],
+        "finalize": "https://example.com/acme/order/TOlocE8rfgo/finalize"
+    }"#
+    let order: Order = parse_order(order_json, "https://example.com/acme/order/TOlocE8rfgo")?
+    assert order.status == .Pending
+    assert order.url == "https://example.com/acme/order/TOlocE8rfgo"
+    assert order.identifiers.len() == 2
+    assert order.identifiers[0] == Identifier.dns("www.example.org")
+    assert order.authorizations.len() == 2
+    assert order.certificate is .None
+
+    let authz_json: str = r#"{
+        "status": "pending",
+        "expires": "2015-03-01T14:09:07.99Z",
+        "identifier": { "type": "dns", "value": "www.example.org" },
+        "challenges": [
+            {
+                "type": "http-01",
+                "url": "https://example.com/acme/chall/prV_B7yEyA4",
+                "status": "pending",
+                "token": "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0"
+            },
+            {
+                "type": "dns-01",
+                "url": "https://example.com/acme/chall/Rg5dV14Gh1Q",
+                "status": "pending",
+                "token": "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"
+            }
+        ],
+        "wildcard": false
+    }"#
+    let authz: Authorization = parse_authorization(authz_json)?
+    assert authz.status == .Pending
+    assert authz.identifier == Identifier.dns("www.example.org")
+    assert authz.challenges.len() == 2
+    let .Some(h) = authz.http01_challenge() else { assert false; return }
+    assert h.token == "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0"
+    let .Some(d) = authz.dns01_challenge() else { assert false; return }
+    assert d.token == "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"
+}
+
+test "parse_problem decodes RFC 8555 Section 6.7 and 6.7.1 subproblems and badNonce" {
+    let bad_nonce_json: str = r#"{
+        "type": "urn:ietf:params:acme:error:badNonce",
+        "detail": "JWS has an invalid anti-replay nonce",
+        "status": 400
+    }"#
+    let bn: Problem = parse_problem(bad_nonce_json)?
+    assert bn.is_bad_nonce()
+    assert bn.kind == .BadNonce
+    assert bn.status == .Some(400u16)
+    assert bn.detail == "JWS has an invalid anti-replay nonce"
+
+    let compound_json: str = r#"{
+        "type": "urn:ietf:params:acme:error:malformed",
+        "detail": "Some of the identifiers requested were rejected",
+        "subproblems": [
+            {
+                "type": "urn:ietf:params:acme:error:malformed",
+                "detail": "Invalid underscore in DNS name",
+                "identifier": { "type": "dns", "value": "_example.org" }
+            },
+            {
+                "type": "urn:ietf:params:acme:error:rejectedIdentifier",
+                "detail": "This CA will not issue for \"example.net\"",
+                "identifier": { "type": "dns", "value": "example.net" }
+            }
+        ]
+    }"#
+    let comp: Problem = parse_problem(compound_json)?
+    assert comp.kind == .Malformed
+    assert comp.subproblems.len() == 2
+    assert comp.subproblems[1].kind == .RejectedIdentifier
+    assert comp.subproblems[1].identifier == .Some(Identifier.dns("example.net"))
+}
+
+test "parse_retry_after handles integer seconds and IMF-fixdate HTTP dates" {
+    let ra_sec: RetryAfter = parse_retry_after(" 5 ")?
+    assert ra_sec == .DelaySeconds(5)
+    assert ra_sec.wait_seconds(1_000_000) == 5
+
+    // Wed, 21 Oct 2015 07:28:00 GMT == 1445412480
+    let ra_date: RetryAfter = parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT")?
+    assert ra_date == .HttpDateUnix(1_445_412_480)
+    assert ra_date.wait_seconds(1_445_412_470) == 10
+    assert ra_date.wait_seconds(1_445_412_500) == 0
+
+    assert (try parse_retry_after("")) is .Err(Error.InvalidProtocol { .. })
+    assert (try parse_retry_after("not-a-date")) is .Err(Error.InvalidProtocol { .. })
+}
+
+test "parse_link_rel extracts RFC 8288 rel parameters" {
+    let hdr: str = "<https://example.com/acme/directory>;rel=\"index\", <https://example.com/acme/cert/chain2>; rel=\"alternate\""
+    assert parse_link_rel(hdr, "index") == .Some("https://example.com/acme/directory")
+    assert parse_link_rel(hdr, "alternate") == .Some("https://example.com/acme/cert/chain2")
+    assert parse_link_rel(hdr, "up") is .None
+}
+
+test "ACME payload encoders produce valid RFC 8555 JSON" {
+    assert encode_new_account_payload(AccountOptions { contacts: ["mailto:ops@example.com"], terms_of_service_agreed: true }) == r#"{"contact":["mailto:ops@example.com"],"termsOfServiceAgreed":true}"#
+    assert encode_new_account_payload(AccountOptions { only_return_existing: true }) == r#"{"onlyReturnExisting":true}"#
+    assert encode_new_order_payload([Identifier.dns("example.com")])? == r#"{"identifiers":[{"type":"dns","value":"example.com"}]}"#
+    assert encode_finalize_payload(b"csr")? == r#"{"csr":"Y3Ny"}"#
+    assert encode_revoke_cert_payload(b"cert", .Some(.KeyCompromise))? == r#"{"certificate":"Y2VydA","reason":1}"#
+    assert encode_revoke_cert_payload(b"cert")? == r#"{"certificate":"Y2VydA"}"#
+}

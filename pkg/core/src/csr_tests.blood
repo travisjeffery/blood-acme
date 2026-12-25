@@ -1,0 +1,62 @@
+namespace acme.core
+
+test "PKCS#10 CSR builds valid DER and PEM with DNS and IP SANs and passes self-signature check" {
+    let key: P256Key = P256Key.from_array([0x66u8; 32])?
+    let req: CsrRequest = CsrRequest {
+        common_name: .Some("example.com"),
+        sans: [
+            .Dns("example.com"),
+            .Dns("*.example.com"),
+            .Ip4([192u8, 0u8, 2u8, 1u8]),
+            .Ip6([0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8]),
+        ],
+    }
+    let der: Vec<u8> = build_csr_p256(req, key)?
+    let parsed: ParsedCsr = verify_csr_p256_der(der.view_of())?
+    assert parsed.common_name == .Some("example.com")
+    assert parsed.sans == req.sans
+    assert std.bytes.eq(parsed.public_point, key.public_uncompressed())
+
+    // PEM round-trip
+    let pem: str = csr_to_pem(der.view_of())
+    assert pem.starts_with("-----BEGIN CERTIFICATE REQUEST-----\n")
+    let block: PemBlock = pem_decode(pem, "CERTIFICATE REQUEST")?
+    assert block.der == der
+}
+
+test "PKCS#10 CSR without Common Name encodes empty Subject and verifies cleanly" {
+    let key: P256Key = P256Key.from_array([0x77u8; 32])?
+    let req: CsrRequest = CsrRequest.for_dns_names(["api.example.test"])
+    let der: Vec<u8> = build_csr_p256(req, key)?
+    let parsed: ParsedCsr = verify_csr_p256_der(der.view_of())?
+    assert parsed.common_name is .None
+    assert parsed.sans == [.Dns("api.example.test")]
+}
+
+test "PKCS#10 CSR rejects tampered signature and invalid SAN/CN inputs" {
+    let key: P256Key = P256Key.from_array([0x88u8; 32])?
+    let der: Vec<u8> = build_csr_p256(CsrRequest.for_dns_names(["example.com"]), key)?
+    let bad: Vec<u8> = der.clone()
+    let last: u64 = bad.len() - 1
+    bad[last] = bad[last] ^ 0x01u8
+    assert (try verify_csr_p256_der(bad.view_of())) is .Err(Error.InvalidSignature { .. })
+
+    // Empty request rejected
+    assert (try build_csr_p256(CsrRequest {}, key)) is .Err(Error.InvalidCsr { .. })
+    // Invalid DNS characters rejected
+    assert (try build_csr_p256(CsrRequest.for_dns_names(["bad host/name"]), key)) is .Err(Error.InvalidCsr { .. })
+}
+
+test "PEM decodes multi-block chains and rejects malformed markers" {
+    let chain: str = pem_encode("CERTIFICATE", b"leaf-bytes")
+    chain.push(pem_encode("CERTIFICATE", b"issuer-bytes"))
+    let blocks: Vec<PemBlock> = pem_decode_all(chain)?
+    assert blocks.len() == 2
+    assert std.bytes.eq(blocks[0].der.view_of(), b"leaf-bytes")
+    assert std.bytes.eq(blocks[1].der.view_of(), b"issuer-bytes")
+
+    assert (try pem_decode("not pem at all")) is .Err(Error.InvalidPem { .. })
+    assert (try pem_decode("-----BEGIN FOO-----\nZm9v\n-----END BAR-----\n")) is .Err(Error.InvalidPem { .. })
+    assert (try pem_decode("-----BEGIN FOO-----\nZm9v\n")) is .Err(Error.InvalidPem { .. })
+    assert (try pem_decode(pem_encode("PRIVATE KEY", b"x"), "CERTIFICATE")) is .Err(Error.InvalidPem { .. })
+}

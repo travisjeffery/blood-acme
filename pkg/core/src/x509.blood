@@ -1,0 +1,180 @@
+namespace acme.core
+
+/// Default certificate renewal window: 30 days in seconds (`30 * 86400 = 2_592_000`).
+pub const DEFAULT_RENEWAL_WINDOW_SECONDS: i64 = 2_592_000
+
+/// Parsed validity and SAN metadata from an X.509 certificate.
+@derive(Eq, Show)
+pub struct CertInfo {
+    /// Certificate `notBefore` timestamp in Unix seconds (inclusive).
+    pub not_before: i64
+    /// Certificate `notAfter` timestamp in Unix seconds (inclusive).
+    pub not_after: i64
+    /// DNS Subject Alternative Names (empty if the certificate has no DNS SANs).
+    pub dns_names: Vec<str>
+}
+
+/// Parses an ASN.1 `UTCTime` (`YYMMDDHHMMSSZ`) or `GeneralizedTime` (`YYYYMMDDHHMMSSZ`) item
+/// into Unix epoch seconds.
+pub fn parse_x509_time(src: [u8], item: DerItem) -> i64 fails { Error } {
+    let body: [u8] = item.body(src)
+    let (year, off): (i32, u64) = if item.tag == DER_UTC_TIME {
+        if body.len() != 13 || body[12] != 'Z' {
+            fail Error.InvalidCertificate { reason: "invalid UTCTime format" }
+        }
+        let yy: i32 = parse_two_digits(body, 0)?.to_i32()
+        let y: i32 = if yy >= 50 { 1900 + yy } else { 2000 + yy }
+        (y, 2)
+    } else if item.tag == DER_GENERALIZED_TIME {
+        if body.len() != 15 || body[14] != 'Z' {
+            fail Error.InvalidCertificate { reason: "invalid GeneralizedTime format" }
+        }
+        let cc: i32 = parse_two_digits(body, 0)?.to_i32()
+        let yy: i32 = parse_two_digits(body, 2)?.to_i32()
+        (cc * 100 + yy, 4)
+    } else {
+        fail Error.InvalidCertificate { reason: "expected UTCTime or GeneralizedTime" }
+    }
+    let month: u8 = parse_two_digits(body, off)?.to_u8()
+    let day: u8 = parse_two_digits(body, off + 2)?.to_u8()
+    let hour: i64 = parse_two_digits(body, off + 4)?.to_i64()
+    let minute: i64 = parse_two_digits(body, off + 6)?.to_i64()
+    let second: i64 = parse_two_digits(body, off + 8)?.to_i64()
+    if month < 1u8 || month > 12u8 || day < 1u8 || day > 31u8 || hour > 23 || minute > 59 || second > 59 {
+        fail Error.InvalidCertificate { reason: "out-of-range X.509 timestamp fields" }
+    }
+    let date: std.time.Date = try {
+        std.time.date(year, std.time.Month(month), std.time.Day(day))?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidCertificate { reason: "invalid calendar date in X.509 timestamp" }
+    }
+    let days: i64 = std.time.days_from_civil(date)
+    days * 86_400 + hour * 3_600 + minute * 60 + second
+}
+
+priv fn parse_two_digits(buf: [u8], at: u64) -> u64 fails { Error } {
+    if at + 2 > buf.len() {
+        fail Error.InvalidCertificate { reason: "truncated decimal digits" }
+    }
+    let a: u8 = buf[at]
+    let b: u8 = buf[at + 1]
+    if a < '0' || a > '9' || b < '0' || b > '9' {
+        fail Error.InvalidCertificate { reason: "non-digit in X.509 timestamp" }
+    }
+    ((a - '0').to_u64() * 10) + (b - '0').to_u64()
+}
+
+/// Parses an X.509 certificate in DER format and extracts its validity period (`not_before`,
+/// `not_after`) and DNS SAN entries.
+pub fn parse_cert_der(der: [u8]) -> CertInfo fails { Error } {
+    let r: DerReader = DerReader.new(der)
+    let cert_seq: DerItem = r.expect(der, DER_SEQUENCE)?
+    r.finish()?
+    let cr: DerReader = r.enter(cert_seq)?
+    let tbs: DerItem = cr.expect(der, DER_SEQUENCE)?
+    let _sig_alg: DerItem = cr.expect(der, DER_SEQUENCE)?
+    let _sig_val: DerItem = cr.expect(der, DER_BIT_STRING)?
+    cr.finish()?
+
+    let tr: DerReader = cr.enter(tbs)?
+    // Optional [0] EXPLICIT version
+    if tr.peek(der) is .Some(t) && t == der_context_tag(0u8, true) {
+        let _ = tr.next(der)?
+    }
+    // serialNumber INTEGER
+    let _serial: DerItem = tr.expect(der, DER_INTEGER)?
+    // signature AlgorithmIdentifier
+    let _alg: DerItem = tr.expect(der, DER_SEQUENCE)?
+    // issuer Name
+    let _issuer: DerItem = tr.expect(der, DER_SEQUENCE)?
+    // validity SEQUENCE { notBefore Time, notAfter Time }
+    let validity: DerItem = tr.expect(der, DER_SEQUENCE)?
+    let vr: DerReader = tr.enter(validity)?
+    let nb_item: DerItem = vr.next(der)?
+    let na_item: DerItem = vr.next(der)?
+    vr.finish()?
+    let not_before: i64 = parse_x509_time(der, nb_item)?
+    let not_after: i64 = parse_x509_time(der, na_item)?
+    if not_after < not_before {
+        fail Error.InvalidCertificate { reason: "certificate notAfter precedes notBefore" }
+    }
+    // subject Name
+    let _subject: DerItem = tr.expect(der, DER_SEQUENCE)?
+    // subjectPublicKeyInfo
+    let _spki: DerItem = tr.expect(der, DER_SEQUENCE)?
+
+    // Optional [1] issuerUniqueID, [2] subjectUniqueID, [3] extensions
+    let dns_names: Vec<str> = []
+    if tr.peek(der) is .Some(t) && t == der_context_tag(1u8, false) {
+        let _ = tr.next(der)?
+    }
+    if tr.peek(der) is .Some(t) && t == der_context_tag(2u8, false) {
+        let _ = tr.next(der)?
+    }
+    if tr.peek(der) is .Some(t) && t == der_context_tag(3u8, true) {
+        let ext_wrap: DerItem = tr.next(der)?
+        let wr: DerReader = tr.enter(ext_wrap)?
+        let exts: DerItem = wr.expect(der, DER_SEQUENCE)?
+        wr.finish()?
+        let er: DerReader = wr.enter(exts)?
+        while !er.is_done() {
+            let ext: DerItem = er.expect(der, DER_SEQUENCE)?
+            let xr: DerReader = er.enter(ext)?
+            let oid: DerItem = xr.expect(der, DER_OID)?
+            if xr.peek(der) is .Some(bt) && bt == DER_BOOLEAN {
+                let _ = xr.next(der)?
+            }
+            let oct: DerItem = xr.expect(der, DER_OCTET_STRING)?
+            xr.finish()?
+            if std.bytes.eq(oid.body(der), OID_SUBJECT_ALT_NAME) {
+                let sans: Vec<SanEntry> = []
+                let oct_r: DerReader = xr.enter(oct)?
+                parse_general_names(der, mut oct_r, mut sans)?
+                for s in sans {
+                    if s is .Dns(name) {
+                        dns_names.push(name.clone())
+                    }
+                }
+            }
+        }
+    }
+    tr.finish()?
+    CertInfo { not_before, not_after, dns_names }
+}
+
+/// Parses the leaf (first) `CERTIFICATE` block from a PEM certificate chain.
+pub fn parse_cert_pem(pem_text: str) -> CertInfo fails { Error } {
+    let block: PemBlock = pem_decode(pem_text, "CERTIFICATE")?
+    parse_cert_der(block.der.view_of())?
+}
+
+/// Returns how many seconds remain until `cert.not_after` relative to `now_unix_seconds`.
+/// Negative values indicate an already-expired certificate.
+pub fn remaining_seconds(cert: CertInfo, now_unix_seconds: i64) -> i64 {
+    cert.not_after.saturating_sub(now_unix_seconds)
+}
+
+/// Decides whether `cert` should be renewed at `now_unix_seconds` given `renew_before_seconds`
+/// (defaults to [[DEFAULT_RENEWAL_WINDOW_SECONDS]], 30 days).
+///
+/// Returns `true` when `not_after - now_unix_seconds <= renew_before_seconds` (including already
+/// expired certificates).
+pub fn needs_renewal(
+    cert: CertInfo,
+    now_unix_seconds: i64,
+    renew_before_seconds: i64 = DEFAULT_RENEWAL_WINDOW_SECONDS,
+) -> bool {
+    let window: i64 = if renew_before_seconds < 0 { 0 } else { renew_before_seconds }
+    remaining_seconds(cert, now_unix_seconds) <= window
+}
+
+/// Convenience helper: parses the leaf PEM certificate and returns whether it needs renewal at
+/// `now_unix_seconds`.
+pub fn pem_needs_renewal(
+    pem_text: str,
+    now_unix_seconds: i64,
+    renew_before_seconds: i64 = DEFAULT_RENEWAL_WINDOW_SECONDS,
+) -> bool fails { Error } {
+    let info: CertInfo = parse_cert_pem(pem_text)?
+    needs_renewal(info, now_unix_seconds, renew_before_seconds)
+}

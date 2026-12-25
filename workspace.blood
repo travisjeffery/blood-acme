@@ -1,0 +1,10 @@
+/// `blood-acme` workspace: pure-Blood ACME v2 (RFC 8555) automatic TLS certificate client.
+Workspace {
+    toolchain: "0.0.22"
+    members: [".", "pkg/core", "examples/basic"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

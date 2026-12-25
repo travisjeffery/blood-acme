@@ -1,0 +1,48 @@
+namespace acme
+
+/// Typed recoverable errors produced by the ACME v2 client, key storage, and challenge responders.
+@derive(Eq, Show)
+pub enum Error {
+    /// Error from pure protocol, cryptographic, JWS, DER, CSR, PEM, or X.509 processing.
+    Core(acme.core.Error)
+    /// HTTP transport or response failure.
+    Http { detail: str }
+    /// Filesystem I/O failure when reading/writing keys, certificates, or HTTP-01 challenge files.
+    Io { path: str, detail: str }
+    /// Operating system cryptographic RNG failure.
+    Random { detail: str }
+    /// Structured RFC 7807 / RFC 8555 §6.7 problem returned by the ACME server.
+    Problem { status: u16, problem: acme.core.Problem }
+    /// Unexpected non-2xx HTTP status without a parseable `application/problem+json` body.
+    UnexpectedStatus { status: u16, body: str }
+    /// Required ACME response header (`Replay-Nonce` or `Location`) was missing or empty.
+    MissingHeader { name: str }
+    /// ACME client operation was called in an invalid precondition state (e.g. before account registration).
+    InvalidState { reason: str }
+    /// Exceeded maximum retries for `badNonce` errors.
+    NonceExhausted { attempts: u64 }
+    /// Polling an order or authorization exceeded `max_poll_attempts` without reaching a terminal state.
+    PollTimeout { url: str, attempts: u64 }
+    /// An authorization or order reached a failed terminal state (`invalid`, `revoked`, `expired`, `deactivated`).
+    OrderFailed { status: str, detail: str }
+    /// Requested ACME capability (such as `revokeCert`) is not advertised by the server's directory.
+    UnsupportedOperation { operation: str }
+}
+
+/// Converts a pure [[acme.core.Error]] into [[Error.Core]].
+priv fn wrap_core(e: acme.core.Error) -> Error {
+    Error.Core(e.clone())
+}
+
+/// Converts a [[std.sys.IoError]] into [[Error.Io]].
+priv fn wrap_io(e: std.sys.IoError) -> Error {
+    Error.Io { path: e.path.clone(), detail: "${e.kind}" }
+}
+
+/// Converts an [[http.ClientError]] into [[Error.Http]].
+priv fn wrap_http(e: http.ClientError) -> Error {
+    match e {
+        .Request { method, url, kind } => Error.Http { detail: "$method $url failed: $kind" }
+        .Response { method, url, status, kind, .. } => Error.Http { detail: "$method $url ($status) failed: $kind" }
+    }
+}

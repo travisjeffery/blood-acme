@@ -1,0 +1,47 @@
+namespace acme.core
+
+test "base64url RFC 4648 test vectors encode and decode cleanly" {
+    assert base64url_encode(b"") == ""
+    assert base64url_encode(b"f") == "Zg"
+    assert base64url_encode(b"fo") == "Zm8"
+    assert base64url_encode(b"foo") == "Zm9v"
+    assert base64url_encode(b"foob") == "Zm9vYg"
+    assert base64url_encode(b"fooba") == "Zm9vYmE"
+    assert base64url_encode(b"foobar") == "Zm9vYmFy"
+
+    assert base64url_decode("")? == []
+    assert std.bytes.eq(base64url_decode("Zg")?.view_of(), b"f")
+    assert std.bytes.eq(base64url_decode("Zm8")?.view_of(), b"fo")
+    assert std.bytes.eq(base64url_decode("Zm9v")?.view_of(), b"foo")
+    assert std.bytes.eq(base64url_decode("Zm9vYg")?.view_of(), b"foob")
+    assert std.bytes.eq(base64url_decode("Zm9vYmE")?.view_of(), b"fooba")
+    assert std.bytes.eq(base64url_decode("Zm9vYmFy")?.view_of(), b"foobar")
+}
+
+test "base64url uses URL-safe '-' and '_' instead of '+' and '/'" {
+    let raw: [u8; 3] = [0xfbu8, 0xffu8, 0xbfu8]
+    let enc: str = base64url_encode(raw)
+    assert enc == "-_-_"
+    assert is_valid_base64url(enc)
+    let dec: Vec<u8> = base64url_decode(enc)?
+    assert std.bytes.eq(dec.view_of(), raw)
+}
+
+test "base64url_decode rejects padding, standard alphabet, whitespace, bad length, and non-zero trailing bits" {
+    // '=' padding rejected
+    assert (try base64url_decode("Zg==")) is .Err(Error.InvalidBase64Url { .. })
+    assert (try base64url_decode("Zm8=")) is .Err(Error.InvalidBase64Url { .. })
+    // Standard base64 '+' and '/' rejected
+    assert (try base64url_decode("+/+/")) is .Err(Error.InvalidBase64Url { .. })
+    // Whitespace rejected
+    assert (try base64url_decode("Zm9v\n")) is .Err(Error.InvalidBase64Url { .. })
+    assert (try base64url_decode(" Zm9v")) is .Err(Error.InvalidBase64Url { .. })
+    // Length mod 4 == 1 rejected
+    assert (try base64url_decode("A")) is .Err(Error.InvalidBase64Url { .. })
+    assert (try base64url_decode("AAAAA")) is .Err(Error.InvalidBase64Url { .. })
+    // Non-canonical non-zero trailing bits rejected ('Zh' has low 4 bits = 1 instead of 0)
+    assert (try base64url_decode("Zh")) is .Err(Error.InvalidBase64Url { .. })
+    assert (try base64url_decode("Zm9")) is .Err(Error.InvalidBase64Url { .. })
+    assert !is_valid_base64url("Zh")
+    assert !is_valid_base64url("Zg==")
+}

@@ -1,0 +1,37 @@
+namespace acme.core
+
+test "JWK thumbprint matches RFC 7638 Section 3.1 exact RSA test vector" {
+    let rsa: Jwk = Jwk.Rsa {
+        n: "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw",
+        e: "AQAB",
+    }
+    let canon: str = rsa.canonical_json()?
+    assert canon.starts_with(r#"{"e":"AQAB","kty":"RSA","n":"0vx7agoebG"#)
+    assert rsa.thumbprint_b64()? == "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+}
+
+test "EC P-256 JWK canonical JSON orders crv, kty, x, y and round-trips uncompressed point" {
+    let secret: [u8; 32] = [0x11u8; 32]
+    let key: P256Key = P256Key.from_array(secret)?
+    let jwk: Jwk = Jwk.from_p256_key(key)
+
+    let canon: str = jwk.canonical_json()?
+    assert canon.starts_with(r#"{"crv":"P-256","kty":"EC","x":""#)
+    assert canon.contains(r#"","y":""#)
+    assert !canon.contains(" ")
+
+    let pt: [u8; 65] = jwk.to_p256_uncompressed()?
+    assert std.bytes.eq(pt, key.public_uncompressed())
+
+    let jwk2: Jwk = Jwk.from_p256_uncompressed(pt)?
+    assert jwk2 == jwk
+    assert jwk2.thumbprint_b64()? == jwk.thumbprint_b64()?
+}
+
+test "JWK rejects unsupported curve and non-base64url coordinates" {
+    let bad_curve: Jwk = Jwk.Ec { crv: "secp256k1", x: "AAAA", y: "AAAA" }
+    assert (try bad_curve.canonical_json()) is .Err(Error.InvalidJws { .. })
+
+    let bad_b64: Jwk = Jwk.Ec { crv: "P-256", x: "not+valid=", y: "AAAA" }
+    assert (try bad_b64.canonical_json()) is .Err(Error.InvalidJws { .. })
+}

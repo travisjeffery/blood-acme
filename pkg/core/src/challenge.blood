@@ -1,0 +1,93 @@
+namespace acme.core
+
+/// URL path prefix for RFC 8555 §8.3 HTTP-01 challenge responses.
+pub const HTTP01_WELL_KNOWN_PREFIX: str = "/.well-known/acme-challenge/"
+
+/// DNS label prefix for RFC 8555 §8.4 DNS-01 TXT records.
+pub const DNS01_RECORD_PREFIX: str = "_acme-challenge."
+
+/// Validates an ACME challenge token per RFC 8555 §8.3.
+///
+/// Tokens must be non-empty and contain only base64url alphabet characters (`A-Z`, `a-z`, `0-9`,
+/// `-`, `_`), rejecting path separators, dots, whitespace, and control characters so tokens are
+/// safe to use in URL paths and filesystem filenames.
+pub fn validate_challenge_token(token: str) fails { Error } {
+    if token.is_empty() {
+        fail Error.InvalidToken { reason: "challenge token must be non-empty" }
+    }
+    if token.len() > 256 {
+        fail Error.InvalidToken { reason: "challenge token exceeds 256 bytes" }
+    }
+    let raw: [u8] = token
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok {
+            fail Error.InvalidToken { reason: "challenge token contains non-base64url byte" }
+        }
+    }
+}
+
+/// Computes the RFC 8555 §8.1 key authorization string: `token + "." + base64url(thumbprint(jwk))`.
+pub fn key_authorization(token: str, jwk: Jwk) -> str fails { Error } {
+    validate_challenge_token(token)?
+    let thumb: str = jwk.thumbprint_b64()?
+    "$token.$thumb"
+}
+
+/// Computes the RFC 8555 §8.1 key authorization string directly from a [[P256Key]].
+pub fn key_authorization_p256(token: str, key: P256Key) -> str fails { Error } {
+    key_authorization(token, Jwk.from_p256_key(key))?
+}
+
+/// Returns the RFC 8555 §8.3 HTTP-01 request path `/.well-known/acme-challenge/<token>`.
+pub fn http01_path(token: str) -> str fails { Error } {
+    validate_challenge_token(token)?
+    "${HTTP01_WELL_KNOWN_PREFIX}$token"
+}
+
+/// Extracts and validates the token from an HTTP-01 request path (`/.well-known/acme-challenge/<token>`).
+/// Returns `.None` if `path` does not start with the HTTP-01 prefix or fails token validation.
+pub fn http01_extract_token(path: str) -> Option<str> {
+    if !path.starts_with(HTTP01_WELL_KNOWN_PREFIX) {
+        return .None
+    }
+    let tok: str = path[HTTP01_WELL_KNOWN_PREFIX.len()..path.len()].clone()
+    let raw: [u8] = tok
+    if raw.len() == 0 || raw.len() > 256 { return .None }
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return .None }
+    }
+    .Some(tok)
+}
+
+/// Computes the RFC 8555 §8.4 DNS-01 TXT record value: `base64url(SHA-256(key_authorization))`.
+pub fn dns01_digest(token: str, jwk: Jwk) -> str fails { Error } {
+    let ka: str = key_authorization(token, jwk)?
+    let hash: [u8; 32] = std.crypto.sha256(ka)
+    base64url_encode(hash)
+}
+
+/// Computes the RFC 8555 §8.4 DNS-01 TXT record value directly from a [[P256Key]].
+pub fn dns01_digest_p256(token: str, key: P256Key) -> str fails { Error } {
+    dns01_digest(token, Jwk.from_p256_key(key))?
+}
+
+/// Computes the RFC 8555 §8.4 DNS-01 TXT record name `_acme-challenge.<domain>`, stripping any
+/// leading wildcard prefix `*.` and trailing dot.
+pub fn dns01_record_name(domain: str) -> str fails { Error } {
+    if domain.is_empty() {
+        fail Error.InvalidProtocol { reason: "domain must be non-empty" }
+    }
+    let start: u64 = if domain.starts_with("*.") { 2 } else { 0 }
+    let end: u64 = if domain.ends_with(".") { domain.len() - 1 } else { domain.len() }
+    if start >= end {
+        fail Error.InvalidProtocol { reason: "invalid domain for DNS-01 record: $domain" }
+    }
+    let base: view str = domain[start..end]
+    "${DNS01_RECORD_PREFIX}$base"
+}

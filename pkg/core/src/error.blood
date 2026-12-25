@@ -1,0 +1,28 @@
+namespace acme.core
+
+/// Typed recoverable errors produced by pure ACME protocol, cryptographic, and encoding routines.
+@derive(Eq, Show)
+pub enum Error {
+    /// Strict RFC 4648 §5 unpadded base64url decoding failed.
+    InvalidBase64Url { reason: str }
+    /// Invalid P-256 private scalar, public point, or key encoding.
+    InvalidKey { reason: str }
+    /// ECDSA signature encoding or cryptographic verification failed.
+    InvalidSignature { reason: str }
+    /// Strict ASN.1 DER decoding or encoding failed.
+    InvalidDer { offset: u64, reason: str }
+    /// PEM framing or base64 payload was malformed.
+    InvalidPem { reason: str }
+    /// PKCS#10 CSR parameters or encoding were invalid.
+    InvalidCsr { reason: str }
+    /// JWK or JWS encoding, parsing, or verification failed.
+    InvalidJws { reason: str }
+    /// ACME challenge token failed RFC 8555 §8.3 character validation.
+    InvalidToken { reason: str }
+    /// X.509 certificate DER or validity timestamp was malformed.
+    InvalidCertificate { reason: str }
+    /// ACME JSON response or HTTP header (`Retry-After`, `Link`) was malformed.
+    InvalidProtocol { reason: str }
+    /// Illegal RFC 8555 order, authorization, or challenge state transition.
+    InvalidStateTransition { from: str, to: str }
+}

@@ -1,0 +1,747 @@
+namespace acme.core
+
+// Pure-Blood NIST P-256 (secp256r1 / prime256v1) elliptic curve and RFC 6979 deterministic ECDSA
+// (ES256) implementation with `caps: []` and zero `unsafe`.
+//
+// NOTE: Pre-alpha and unaudited. Do not use in production without an independent security audit.
+
+/// Montgomery domain parameters for a 256-bit odd prime modulus.
+priv struct Mod256 {
+    m: [u64; 4]
+    n0: u64
+    one: [u64; 4]
+    rr: [u64; 4]
+    m_minus_2: [u64; 4]
+}
+
+priv const MOD_P: Mod256 = Mod256 {
+    m: [0xffffffffffffffffu64, 0x00000000ffffffffu64, 0x0000000000000000u64, 0xffffffff00000001u64]
+    n0: 0x0000000000000001u64
+    one: [0x0000000000000001u64, 0xffffffff00000000u64, 0xffffffffffffffffu64, 0x00000000fffffffeu64]
+    rr: [0x0000000000000003u64, 0xfffffffbffffffffu64, 0xfffffffffffffffeu64, 0x00000004fffffffdu64]
+    m_minus_2: [0xfffffffffffffffdu64, 0x00000000ffffffffu64, 0x0000000000000000u64, 0xffffffff00000001u64]
+}
+
+priv const MOD_N: Mod256 = Mod256 {
+    m: [0xf3b9cac2fc632551u64, 0xbce6faada7179e84u64, 0xffffffffffffffffu64, 0xffffffff00000000u64]
+    n0: 0xccd1c8aaee00bc4fu64
+    one: [0x0c46353d039cdaafu64, 0x4319055258e8617bu64, 0x0000000000000000u64, 0x00000000ffffffffu64]
+    rr: [0x83244c95be79eea2u64, 0x4699799c49bd6fa6u64, 0x2845b2392b6bec59u64, 0x66e12d94f3d95620u64]
+    m_minus_2: [0xf3b9cac2fc63254fu64, 0xbce6faada7179e84u64, 0xffffffffffffffffu64, 0xffffffff00000000u64]
+}
+
+priv const P256_B_MONT: [u64; 4] = [0xd89cdf6229c4bddfu64, 0xacf005cd78843090u64, 0xe5a220abf7212ed6u64, 0xdc30061d04874834u64]
+priv const P256_GX_MONT: [u64; 4] = [0x79e730d418a9143cu64, 0x75ba95fc5fedb601u64, 0x79fb732b77622510u64, 0x18905f76a53755c6u64]
+priv const P256_GY_MONT: [u64; 4] = [0xddf25357ce95560au64, 0x8b4ab8e4ba19e45cu64, 0xd2e88688dd21f325u64, 0x8571ff1825885d85u64]
+priv const LIMB_ZERO: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+priv const LIMB_ONE: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+
+/// OID `1.2.840.10045.2.1` (id-ecPublicKey).
+priv const OID_EC_PUBLIC_KEY: [u8; 7] = [0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8]
+/// OID `1.2.840.10045.3.1.7` (prime256v1 / secp256r1).
+priv const OID_PRIME256V1: [u8; 8] = [0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8]
+
+/// Projective point `(X : Y : Z)` on P-256 in Montgomery coordinates (`x = X/Z`, `y = Y/Z`).
+/// Point at infinity is `(0 : 1 : 0)`.
+priv struct ProjPt {
+    x: [u64; 4]
+    y: [u64; 4]
+    z: [u64; 4]
+}
+
+@inline
+priv fn ct_select4(bit: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mask: u64 = std.crypto.ct_mask_u64(bit)
+    [
+        std.crypto.ct_pick_u64(mask, a[0], b[0]),
+        std.crypto.ct_pick_u64(mask, a[1], b[1]),
+        std.crypto.ct_pick_u64(mask, a[2], b[2]),
+        std.crypto.ct_pick_u64(mask, a[3], b[3]),
+    ]
+}
+
+@inline
+priv fn ct_select_pt(bit: u64, a: ProjPt, b: ProjPt) -> ProjPt {
+    ProjPt {
+        x: ct_select4(bit, a.x, b.x),
+        y: ct_select4(bit, a.y, b.y),
+        z: ct_select4(bit, a.z, b.z),
+    }
+}
+
+@inline
+priv fn limbs_is_zero(a: [u64; 4]) -> u64 {
+    std.crypto.ct_is_zero_u64(a[0] | a[1] | a[2] | a[3])
+}
+
+@inline
+@overflow(wrap)
+priv fn add4(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (s0, c0) = std.crypto.ct_add_carry_u64(a[0], b[0], 0u64)
+    let (s1, c1) = std.crypto.ct_add_carry_u64(a[1], b[1], c0)
+    let (s2, c2) = std.crypto.ct_add_carry_u64(a[2], b[2], c1)
+    let (s3, c3) = std.crypto.ct_add_carry_u64(a[3], b[3], c2)
+    ([s0, s1, s2, s3], c3)
+}
+
+@inline
+@overflow(wrap)
+priv fn sub_borrow_u64(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let d1: u64 = a - b
+    let b1: u64 = std.crypto.ct_borrow_u64(a, b, d1)
+    let d2: u64 = d1 - borrow
+    let b2: u64 = std.crypto.ct_borrow_u64(d1, borrow, d2)
+    (d2, b1 | b2)
+}
+
+@inline
+@overflow(wrap)
+priv fn sub4(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (d0, b0) = sub_borrow_u64(a[0], b[0], 0u64)
+    let (d1, b1) = sub_borrow_u64(a[1], b[1], b0)
+    let (d2, b2) = sub_borrow_u64(a[2], b[2], b1)
+    let (d3, b3) = sub_borrow_u64(a[3], b[3], b2)
+    ([d0, d1, d2, d3], b3)
+}
+
+/// Returns `1` iff `a < b` (constant-time).
+@inline
+priv fn lt4(a: [u64; 4], b: [u64; 4]) -> u64 {
+    let (_, borrow) = sub4(a, b)
+    borrow
+}
+
+@inline
+priv fn mod_add(md: Mod256, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (sum, carry) = add4(a, b)
+    let (diff, borrow) = sub4(sum, md.m)
+    let use_diff: u64 = carry | (1u64 - borrow)
+    ct_select4(use_diff, diff, sum)
+}
+
+@inline
+priv fn mod_sub(md: Mod256, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (diff, borrow) = sub4(a, b)
+    let (fixed, _) = add4(diff, md.m)
+    ct_select4(borrow, fixed, diff)
+}
+
+/// Constant-time CIOS Montgomery multiplication: `a * b * R^-1 mod md.m`.
+@overflow(wrap)
+priv fn mont_mul(md: Mod256, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let t: [u64; 5] = [0u64; 5]
+    let t_hi: u64 = 0u64
+    for i in 0u64..4u64 {
+        let ai: u64 = a[i]
+        let c: u64 = 0u64
+        for j in 0u64..4u64 {
+            let p: std.u64.Wide = std.u64.mul_wide(ai, b[j])
+            let (s1, c1) = std.crypto.ct_add_carry_u64(t[j], p.lo, 0u64)
+            let (s2, c2) = std.crypto.ct_add_carry_u64(s1, c, 0u64)
+            t[j] = s2
+            c = p.hi + c1 + c2
+        }
+        let (s4, c4) = std.crypto.ct_add_carry_u64(t[4], c, 0u64)
+        t[4] = s4
+        t_hi = c4
+
+        let q: u64 = t[0] * md.n0
+        let p0: std.u64.Wide = std.u64.mul_wide(q, md.m[0])
+        let (_, rc0) = std.crypto.ct_add_carry_u64(t[0], p0.lo, 0u64)
+        let rc: u64 = p0.hi + rc0
+        for j in 1u64..4u64 {
+            let pj: std.u64.Wide = std.u64.mul_wide(q, md.m[j])
+            let (rs1, rc1) = std.crypto.ct_add_carry_u64(t[j], pj.lo, 0u64)
+            let (rs2, rc2) = std.crypto.ct_add_carry_u64(rs1, rc, 0u64)
+            t[j - 1] = rs2
+            rc = pj.hi + rc1 + rc2
+        }
+        let (rs4, rc4) = std.crypto.ct_add_carry_u64(t[4], rc, 0u64)
+        t[3] = rs4
+        t[4] = t_hi + rc4
+    }
+    let res: [u64; 4] = [t[0], t[1], t[2], t[3]]
+    let (diff, borrow) = sub4(res, md.m)
+    let use_diff: u64 = t[4] | (1u64 - borrow)
+    ct_select4(use_diff, diff, res)
+}
+
+@inline
+priv fn to_mont(md: Mod256, a: [u64; 4]) -> [u64; 4] {
+    mont_mul(md, a, md.rr)
+}
+
+@inline
+priv fn from_mont(md: Mod256, a: [u64; 4]) -> [u64; 4] {
+    mont_mul(md, a, LIMB_ONE)
+}
+
+/// Constant-time modular inversion via Fermat's Little Theorem (`a^(m-2) mod m` in Montgomery form).
+priv fn mont_inv(md: Mod256, a_mont: [u64; 4]) -> [u64; 4] {
+    let acc: [u64; 4] = md.one
+    let base: [u64; 4] = a_mont
+    for limb_idx in 0u64..4u64 {
+        let w: u64 = md.m_minus_2[limb_idx]
+        for bit_idx in 0u64..64u64 {
+            let bit: u64 = (w >> bit_idx) & 1u64
+            let prod: [u64; 4] = mont_mul(md, acc, base)
+            acc = ct_select4(bit, prod, acc)
+            base = mont_mul(md, base, base)
+        }
+    }
+    acc
+}
+
+@inline
+priv fn fp_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mod_add(MOD_P, a, b) }
+@inline
+priv fn fp_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mod_sub(MOD_P, a, b) }
+@inline
+priv fn fp_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mont_mul(MOD_P, a, b) }
+@inline
+priv fn fp_sq(a: [u64; 4]) -> [u64; 4] { mont_mul(MOD_P, a, a) }
+
+/// Complete point addition on P-256 (Renes-Costello-Batina 2015, Algorithm 4 for `a = -3`).
+/// Exception-free for all pairs including doubling, inverses, and the point at infinity.
+priv fn pt_add(p1: ProjPt, p2: ProjPt) -> ProjPt {
+    let t0: [u64; 4] = fp_mul(p1.x, p2.x)
+    let t1: [u64; 4] = fp_mul(p1.y, p2.y)
+    let t2: [u64; 4] = fp_mul(p1.z, p2.z)
+    let t3: [u64; 4] = fp_add(p1.x, p1.y)
+    let t4: [u64; 4] = fp_add(p2.x, p2.y)
+    t3 = fp_mul(t3, t4)
+    t4 = fp_add(t0, t1)
+    t3 = fp_sub(t3, t4)
+    t4 = fp_add(p1.y, p1.z)
+    let x3: [u64; 4] = fp_add(p2.y, p2.z)
+    t4 = fp_mul(t4, x3)
+    x3 = fp_add(t1, t2)
+    t4 = fp_sub(t4, x3)
+    x3 = fp_add(p1.x, p1.z)
+    let y3: [u64; 4] = fp_add(p2.x, p2.z)
+    x3 = fp_mul(x3, y3)
+    y3 = fp_add(t0, t2)
+    y3 = fp_sub(x3, y3)
+    let z3: [u64; 4] = fp_mul(P256_B_MONT, t2)
+    x3 = fp_sub(y3, z3)
+    z3 = fp_add(x3, x3)
+    x3 = fp_add(x3, z3)
+    z3 = fp_sub(t1, x3)
+    x3 = fp_add(t1, x3)
+    y3 = fp_mul(P256_B_MONT, y3)
+    t1 = fp_add(t2, t2)
+    t2 = fp_add(t1, t2)
+    y3 = fp_sub(y3, t2)
+    y3 = fp_sub(y3, t0)
+    t1 = fp_add(y3, y3)
+    y3 = fp_add(t1, y3)
+    t1 = fp_add(t0, t0)
+    t0 = fp_add(t1, t0)
+    t0 = fp_sub(t0, t2)
+    t1 = fp_mul(t4, y3)
+    t2 = fp_mul(t0, y3)
+    y3 = fp_mul(x3, z3)
+    y3 = fp_add(y3, t2)
+    x3 = fp_mul(t3, x3)
+    x3 = fp_sub(x3, t1)
+    z3 = fp_mul(t4, z3)
+    t1 = fp_mul(t3, t0)
+    z3 = fp_add(z3, t1)
+    ProjPt { x: x3, y: y3, z: z3 }
+}
+
+/// Complete point doubling on P-256 (Renes-Costello-Batina 2015, Algorithm 6 for `a = -3`).
+priv fn pt_double(p: ProjPt) -> ProjPt {
+    let t0: [u64; 4] = fp_sq(p.x)
+    let t1: [u64; 4] = fp_sq(p.y)
+    let t2: [u64; 4] = fp_sq(p.z)
+    let t3: [u64; 4] = fp_mul(p.x, p.y)
+    t3 = fp_add(t3, t3)
+    let z3: [u64; 4] = fp_mul(p.x, p.z)
+    z3 = fp_add(z3, z3)
+    let y3: [u64; 4] = fp_mul(P256_B_MONT, t2)
+    y3 = fp_sub(y3, z3)
+    let x3: [u64; 4] = fp_add(y3, y3)
+    y3 = fp_add(x3, y3)
+    x3 = fp_sub(t1, y3)
+    y3 = fp_add(t1, y3)
+    y3 = fp_mul(x3, y3)
+    x3 = fp_mul(x3, t3)
+    t3 = fp_add(t2, t2)
+    t2 = fp_add(t2, t3)
+    z3 = fp_mul(P256_B_MONT, z3)
+    z3 = fp_sub(z3, t2)
+    z3 = fp_sub(z3, t0)
+    t3 = fp_add(z3, z3)
+    z3 = fp_add(z3, t3)
+    t3 = fp_add(t0, t0)
+    t0 = fp_add(t3, t0)
+    t0 = fp_sub(t0, t2)
+    t0 = fp_mul(t0, z3)
+    y3 = fp_add(y3, t0)
+    t0 = fp_mul(p.y, p.z)
+    t0 = fp_add(t0, t0)
+    z3 = fp_mul(t0, z3)
+    x3 = fp_sub(x3, z3)
+    z3 = fp_mul(t0, t1)
+    z3 = fp_add(z3, z3)
+    z3 = fp_add(z3, z3)
+    ProjPt { x: x3, y: y3, z: z3 }
+}
+
+priv fn pt_infinity() -> ProjPt {
+    ProjPt { x: LIMB_ZERO, y: MOD_P.one, z: LIMB_ZERO }
+}
+
+priv fn pt_generator() -> ProjPt {
+    ProjPt { x: P256_GX_MONT, y: P256_GY_MONT, z: MOD_P.one }
+}
+
+/// Constant-time 256-bit scalar multiplication `k * base`.
+priv fn pt_scalar_mul(k: [u64; 4], base: ProjPt) -> ProjPt {
+    let acc: ProjPt = pt_infinity()
+    let cur: ProjPt = base
+    for limb_idx in 0u64..4u64 {
+        let w: u64 = k[limb_idx]
+        for bit_idx in 0u64..64u64 {
+            let bit: u64 = (w >> bit_idx) & 1u64
+            let sum: ProjPt = pt_add(acc, cur)
+            acc = ct_select_pt(bit, sum, acc)
+            cur = pt_double(cur)
+        }
+    }
+    acc
+}
+
+priv fn load_be32(bytes: [u8]) -> [u64; 4] requires bytes.len() == 32 {
+    [
+        std.bytes.load_u64_be(bytes, 24),
+        std.bytes.load_u64_be(bytes, 16),
+        std.bytes.load_u64_be(bytes, 8),
+        std.bytes.load_u64_be(bytes, 0),
+    ]
+}
+
+priv fn store_be32(a: [u64; 4]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_be_slice(mut out, 0, a[3])
+    std.bytes.store_u64_be_slice(mut out, 8, a[2])
+    std.bytes.store_u64_be_slice(mut out, 16, a[1])
+    std.bytes.store_u64_be_slice(mut out, 24, a[0])
+    out
+}
+
+/// Converts a projective point to uncompressed SEC 1 bytes (`0x04 || X || Y`).
+/// Returns `.None` for the point at infinity.
+priv fn pt_to_uncompressed(p: ProjPt) -> Option<[u8; 65]> {
+    if limbs_is_zero(p.z) == 1u64 {
+        return .None
+    }
+    let z_inv: [u64; 4] = mont_inv(MOD_P, p.z)
+    let x_aff: [u64; 4] = from_mont(MOD_P, fp_mul(p.x, z_inv))
+    let y_aff: [u64; 4] = from_mont(MOD_P, fp_mul(p.y, z_inv))
+    let xb: [u8; 32] = store_be32(x_aff)
+    let yb: [u8; 32] = store_be32(y_aff)
+    let out: [u8; 65] = [0u8; 65]
+    out[0] = 0x04u8
+    let _ = std.slice.copy_bytes(mut out[1..33], xb)
+    let _ = std.slice.copy_bytes(mut out[33..65], yb)
+    .Some(out)
+}
+
+/// Parses and validates an uncompressed SEC 1 P-256 point (`0x04 || X || Y`).
+priv fn pt_from_uncompressed(point: [u8]) -> Option<ProjPt> {
+    if point.len() != 65 || point[0] != 0x04u8 {
+        return .None
+    }
+    let x: [u64; 4] = load_be32(point[1..33])
+    let y: [u64; 4] = load_be32(point[33..65])
+    if lt4(x, MOD_P.m) == 0u64 || lt4(y, MOD_P.m) == 0u64 {
+        return .None
+    }
+    let xm: [u64; 4] = to_mont(MOD_P, x)
+    let ym: [u64; 4] = to_mont(MOD_P, y)
+    // Check y^2 == x^3 - 3x + b (mod p)
+    let lhs: [u64; 4] = fp_sq(ym)
+    let x2: [u64; 4] = fp_sq(xm)
+    let x3: [u64; 4] = fp_mul(x2, xm)
+    let three_x: [u64; 4] = fp_add(fp_add(xm, xm), xm)
+    let rhs: [u64; 4] = fp_add(fp_sub(x3, three_x), P256_B_MONT)
+    let diff: [u64; 4] = fp_sub(lhs, rhs)
+    if limbs_is_zero(diff) == 0u64 {
+        return .None
+    }
+    .Some(ProjPt { x: xm, y: ym, z: MOD_P.one })
+}
+
+/// Reduces a 256-bit integer modulo `n` (`0 <= x < 2^256` -> `x mod n`, since `2^256 < 2*n`).
+priv fn reduce_mod_n(x: [u64; 4]) -> [u64; 4] {
+    let (diff, borrow) = sub4(x, MOD_N.m)
+    ct_select4(1u64 - borrow, diff, x)
+}
+
+/// Returns whether `d` is a valid P-256 private scalar (`1 <= d < n`).
+pub fn p256_scalar_valid(d: [u8; 32]) -> bool {
+    let k: [u64; 4] = load_be32(d)
+    let valid: bool = limbs_is_zero(k) == 0u64 && lt4(k, MOD_N.m) == 1u64
+    std.mem.volatile_zero_slice(mut k)
+    valid
+}
+
+/// Returns whether `point` is a valid uncompressed SEC 1 P-256 public point (`0x04 || X || Y`)
+/// lying on the curve.
+pub fn p256_point_valid(point: [u8]) -> bool {
+    pt_from_uncompressed(point) is .Some(_)
+}
+
+/// A NIST P-256 (ES256) private key used for ACME account authentication and certificate CSRs.
+///
+/// The private scalar is hidden from `Show` and can be erased in place with [[P256Key.wipe]].
+pub struct P256Key {
+    priv scalar: [u8; 32]
+    priv public_point: [u8; 65]
+}
+
+impl std.Show for P256Key {
+    fn show(_k: Self, mut out: str) { out.push("P256Key([REDACTED])") }
+}
+
+/// Constructs a [[P256Key]] from a 32-byte big-endian private scalar (`1 <= d < n`).
+pub fn P256Key.from_array(secret: [u8; 32]) -> P256Key fails { Error } {
+    if !p256_scalar_valid(secret) {
+        fail Error.InvalidKey { reason: "P-256 scalar must be in [1, n-1]" }
+    }
+    let k: [u64; 4] = load_be32(secret)
+    let pt: ProjPt = pt_scalar_mul(k, pt_generator())
+    std.mem.volatile_zero_slice(mut k)
+    let .Some(pub_pt) = pt_to_uncompressed(pt) else {
+        fail Error.InvalidKey { reason: "derived public key at infinity" }
+    }
+    P256Key { scalar: secret, public_point: pub_pt }
+}
+
+/// Constructs a [[P256Key]] from a 32-byte slice.
+pub fn P256Key.from_bytes(secret: [u8]) -> P256Key fails { Error } {
+    if secret.len() != 32 {
+        fail Error.InvalidKey { reason: "P-256 private scalar must be exactly 32 bytes" }
+    }
+    let arr: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut arr, secret)
+    let res: Result<P256Key, Error> = try { .Ok(P256Key.from_array(arr)?) } catch { e => .Err(e) }
+    std.mem.volatile_zero_slice(mut arr)
+    match res {
+        .Ok(k) => k
+        .Err(e) => fail e
+    }
+}
+
+/// Erases the private scalar in place using volatile stores.
+pub fn P256Key.wipe(mut k: P256Key) {
+    std.mem.volatile_zero_slice(mut k.scalar)
+}
+
+/// Returns the 65-byte uncompressed SEC 1 public point (`0x04 || X || Y`).
+pub fn P256Key.public_uncompressed(k: P256Key) -> [u8; 65] {
+    k.public_point
+}
+
+/// Returns the `(X, Y)` affine coordinates of the public key as two 32-byte big-endian arrays.
+pub fn P256Key.public_xy(k: P256Key) -> ([u8; 32], [u8; 32]) {
+    let x: [u8; 32] = [0u8; 32]
+    let y: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut x, k.public_point[1..33])
+    let _ = std.slice.copy_bytes(mut y, k.public_point[33..65])
+    (x, y)
+}
+
+/// Updates RFC 6979 HMAC DRBG state `(K, V)` with optional `extra` payload (`sep || x || h1`).
+priv fn rfc6979_update(mut k: [u8; 32], mut v: [u8; 32], sep: u8, has_seed: bool, x: [u8; 32], h1: [u8; 32]) {
+    let buf: [u8; 97] = [0u8; 97]
+    let _ = std.slice.copy_bytes(mut buf[0..32], v)
+    buf[32] = sep
+    let len: u64 = if has_seed {
+        let _ = std.slice.copy_bytes(mut buf[33..65], x)
+        let _ = std.slice.copy_bytes(mut buf[65..97], h1)
+        97
+    } else {
+        33
+    }
+    let next_k: [u8; 32] = std.crypto.hmac_sha256(k, buf[0..len])
+    let _ = std.slice.copy_bytes(mut k, next_k)
+    let next_v: [u8; 32] = std.crypto.hmac_sha256(k, v)
+    let _ = std.slice.copy_bytes(mut v, next_v)
+    std.mem.volatile_zero_slice(mut buf)
+    std.mem.volatile_zero_slice(mut next_k)
+    std.mem.volatile_zero_slice(mut next_v)
+}
+
+/// Signs a 32-byte SHA-256 `digest` with RFC 6979 deterministic ECDSA P-256, returning the raw
+/// 64-byte IEEE P1363 / JWS ES256 (`R || S`) signature.
+pub fn P256Key.sign_digest_raw(key: P256Key, digest: [u8; 32]) -> [u8; 64] {
+    let e_limbs: [u64; 4] = reduce_mod_n(load_be32(digest))
+    let h1: [u8; 32] = store_be32(e_limbs)
+    let d_limbs: [u64; 4] = load_be32(key.scalar)
+
+    // RFC 6979 §3.2 steps b..g
+    let drbg_k: [u8; 32] = [0x00u8; 32]
+    let drbg_v: [u8; 32] = [0x01u8; 32]
+    rfc6979_update(mut drbg_k, mut drbg_v, 0x00u8, true, key.scalar, h1)
+    rfc6979_update(mut drbg_k, mut drbg_v, 0x01u8, true, key.scalar, h1)
+
+    let d_mont: [u64; 4] = to_mont(MOD_N, d_limbs)
+    let e_mont: [u64; 4] = to_mont(MOD_N, e_limbs)
+
+    let out: [u8; 64] = [0u8; 64]
+    loop {
+        let cand: [u8; 32] = std.crypto.hmac_sha256(drbg_k, drbg_v)
+        let _ = std.slice.copy_bytes(mut drbg_v, cand)
+        if p256_scalar_valid(cand) {
+            let k_limbs: [u64; 4] = load_be32(cand)
+            let r_pt: ProjPt = pt_scalar_mul(k_limbs, pt_generator())
+            if pt_to_uncompressed(r_pt) is .Some(r_uncomp) {
+                let r_limbs: [u64; 4] = reduce_mod_n(load_be32(r_uncomp[1..33]))
+                if limbs_is_zero(r_limbs) == 0u64 {
+                    let k_inv_mont: [u64; 4] = mont_inv(MOD_N, to_mont(MOD_N, k_limbs))
+                    let r_mont: [u64; 4] = to_mont(MOD_N, r_limbs)
+                    let rd_mont: [u64; 4] = mont_mul(MOD_N, r_mont, d_mont)
+                    let num_mont: [u64; 4] = mod_add(MOD_N, e_mont, rd_mont)
+                    let s_limbs: [u64; 4] = from_mont(MOD_N, mont_mul(MOD_N, k_inv_mont, num_mont))
+                    if limbs_is_zero(s_limbs) == 0u64 {
+                        let rb: [u8; 32] = store_be32(r_limbs)
+                        let sb: [u8; 32] = store_be32(s_limbs)
+                        let _ = std.slice.copy_bytes(mut out[0..32], rb)
+                        let _ = std.slice.copy_bytes(mut out[32..64], sb)
+                        std.mem.volatile_zero_slice(mut k_limbs)
+                        std.mem.volatile_zero_slice(mut cand)
+                        break
+                    }
+                }
+            }
+            std.mem.volatile_zero_slice(mut k_limbs)
+        }
+        std.mem.volatile_zero_slice(mut cand)
+        rfc6979_update(mut drbg_k, mut drbg_v, 0x00u8, false, key.scalar, h1)
+    }
+
+    std.mem.volatile_zero_slice(mut d_limbs)
+    std.mem.volatile_zero_slice(mut d_mont)
+    std.mem.volatile_zero_slice(mut drbg_k)
+    std.mem.volatile_zero_slice(mut drbg_v)
+    out
+}
+
+/// Hashes `message` with SHA-256 and signs it with ES256, returning the raw 64-byte `R || S`
+/// signature.
+pub fn P256Key.sign_message_raw(key: P256Key, message: [u8]) -> [u8; 64] {
+    let digest: [u8; 32] = std.crypto.sha256(message)
+    key.sign_digest_raw(digest)
+}
+
+/// Signs a 32-byte SHA-256 `digest` with ECDSA P-256, returning canonical ASN.1 DER
+/// `Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }`.
+pub fn P256Key.sign_digest_der(key: P256Key, digest: [u8; 32]) -> Vec<u8> {
+    let raw: [u8; 64] = key.sign_digest_raw(digest)
+    ecdsa_raw_to_der(raw) ?? []
+}
+
+/// Hashes `message` with SHA-256 and signs it with ECDSA P-256, returning canonical ASN.1 DER.
+pub fn P256Key.sign_message_der(key: P256Key, message: [u8]) -> Vec<u8> {
+    let digest: [u8; 32] = std.crypto.sha256(message)
+    key.sign_digest_der(digest)
+}
+
+/// Converts a raw 64-byte IEEE P1363 / JWS ES256 signature (`R || S`) to canonical ASN.1 DER.
+pub fn ecdsa_raw_to_der(sig_raw: [u8]) -> Vec<u8> fails { Error } {
+    if sig_raw.len() != 64 {
+        fail Error.InvalidSignature { reason: "raw ES256 signature must be 64 bytes" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(72)
+    let seq: u64 = der_open(mut out, DER_SEQUENCE)
+    der_push_uint(mut out, sig_raw[0..32])?
+    der_push_uint(mut out, sig_raw[32..64])?
+    der_close(mut out, seq)?
+    out.into_vec()
+}
+
+/// Converts a canonical ASN.1 DER ECDSA P-256 signature to a fixed 64-byte raw `R || S` array.
+pub fn ecdsa_der_to_raw(sig_der: [u8]) -> [u8; 64] fails { Error } {
+    let r: DerReader = DerReader.new(sig_der)
+    let seq: DerItem = r.expect(sig_der, DER_SEQUENCE)?
+    r.finish()?
+    let inner: DerReader = r.enter(seq)?
+    let ri: DerItem = inner.expect(sig_der, DER_INTEGER)?
+    let si: DerItem = inner.expect(sig_der, DER_INTEGER)?
+    inner.finish()?
+    let rb: [u8] = der_read_uint(sig_der, ri)?
+    let sb: [u8] = der_read_uint(sig_der, si)?
+    if rb.len() > 32 || sb.len() > 32 {
+        fail Error.InvalidSignature { reason: "DER ECDSA integer exceeds 32 bytes" }
+    }
+    let out: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut out[32 - rb.len()..32], rb)
+    let _ = std.slice.copy_bytes(mut out[64 - sb.len()..64], sb)
+    out
+}
+
+/// Verifies a raw 64-byte ES256 signature (`R || S`) over `digest` against uncompressed public
+/// point `pub_uncompressed` (`0x04 || X || Y`).
+pub fn p256_verify_digest_raw(pub_uncompressed: [u8], digest: [u8; 32], sig_raw: [u8]) -> bool {
+    if sig_raw.len() != 64 { return false }
+    let .Some(q_pt) = pt_from_uncompressed(pub_uncompressed) else { return false }
+    let r: [u64; 4] = load_be32(sig_raw[0..32])
+    let s: [u64; 4] = load_be32(sig_raw[32..64])
+    if limbs_is_zero(r) == 1u64 || lt4(r, MOD_N.m) == 0u64 { return false }
+    if limbs_is_zero(s) == 1u64 || lt4(s, MOD_N.m) == 0u64 { return false }
+
+    let e: [u64; 4] = reduce_mod_n(load_be32(digest))
+    let w_mont: [u64; 4] = mont_inv(MOD_N, to_mont(MOD_N, s))
+    let u1: [u64; 4] = from_mont(MOD_N, mont_mul(MOD_N, to_mont(MOD_N, e), w_mont))
+    let u2: [u64; 4] = from_mont(MOD_N, mont_mul(MOD_N, to_mont(MOD_N, r), w_mont))
+
+    let p1: ProjPt = pt_scalar_mul(u1, pt_generator())
+    let p2: ProjPt = pt_scalar_mul(u2, q_pt)
+    let sum: ProjPt = pt_add(p1, p2)
+    let .Some(sum_uncomp) = pt_to_uncompressed(sum) else { return false }
+    let x_mod_n: [u64; 4] = reduce_mod_n(load_be32(sum_uncomp[1..33]))
+    let diff: [u64; 4] = mod_sub(MOD_N, x_mod_n, r)
+    limbs_is_zero(diff) == 1u64
+}
+
+/// Verifies a raw 64-byte ES256 signature (`R || S`) over SHA-256(`message`).
+pub fn p256_verify_message_raw(pub_uncompressed: [u8], message: [u8], sig_raw: [u8]) -> bool {
+    let digest: [u8; 32] = std.crypto.sha256(message)
+    p256_verify_digest_raw(pub_uncompressed, digest, sig_raw)
+}
+
+/// Verifies an ASN.1 DER ECDSA P-256 signature over `digest`.
+pub fn p256_verify_digest_der(pub_uncompressed: [u8], digest: [u8; 32], sig_der: [u8]) -> bool {
+    let raw: [u8; 64] = match (try ecdsa_der_to_raw(sig_der)) {
+        .Ok(r) => r
+        .Err(_) => return false
+    }
+    p256_verify_digest_raw(pub_uncompressed, digest, raw)
+}
+
+/// Verifies an ASN.1 DER ECDSA P-256 signature over SHA-256(`message`).
+pub fn p256_verify_message_der(pub_uncompressed: [u8], message: [u8], sig_der: [u8]) -> bool {
+    let digest: [u8; 32] = std.crypto.sha256(message)
+    p256_verify_digest_der(pub_uncompressed, digest, sig_der)
+}
+
+/// Encodes `key` as unencrypted PKCS#8 `PrivateKeyInfo` DER (RFC 5958 / RFC 5915).
+pub fn P256Key.to_pkcs8_der(key: P256Key) -> Vec<u8> {
+    // Inner ECPrivateKey: SEQUENCE { version(1), OCTET STRING(scalar), [1] EXPLICIT BIT STRING(pub) }
+    let ec_key: std.bytes.Bytes = std.bytes.Bytes.with_capacity(112)
+    let ec_seq: u64 = der_open(mut ec_key, DER_SEQUENCE)
+    der_push_u64(mut ec_key, 1) ?? ()
+    der_push_octet_string(mut ec_key, key.scalar) ?? ()
+    let pub_ctx: u64 = der_open(mut ec_key, der_context_tag(1u8, true))
+    der_push_bit_string(mut ec_key, key.public_point) ?? ()
+    der_close(mut ec_key, pub_ctx) ?? ()
+    der_close(mut ec_key, ec_seq) ?? ()
+
+    // Outer PrivateKeyInfo: SEQUENCE { version(0), AlgorithmIdentifier, OCTET STRING(ec_key) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160)
+    let top: u64 = der_open(mut out, DER_SEQUENCE)
+    der_push_u64(mut out, 0) ?? ()
+    let alg: u64 = der_open(mut out, DER_SEQUENCE)
+    der_push_oid(mut out, OID_EC_PUBLIC_KEY) ?? ()
+    der_push_oid(mut out, OID_PRIME256V1) ?? ()
+    der_close(mut out, alg) ?? ()
+    der_push_octet_string(mut out, ec_key.view_of()) ?? ()
+    der_close(mut out, top) ?? ()
+
+    std.crypto.Wipe.wipe_in_place(mut ec_key)
+    out.into_vec()
+}
+
+/// Encodes `key` as an unencrypted PKCS#8 PEM block (`-----BEGIN PRIVATE KEY-----`).
+pub fn P256Key.to_pkcs8_pem(key: P256Key) -> str {
+    let der: Vec<u8> = key.to_pkcs8_der()
+    let pem: str = pem_encode("PRIVATE KEY", der.view_of())
+    std.crypto.Wipe.wipe_in_place(mut der)
+    pem
+}
+
+/// Parses a P-256 private key from SEC 1 `ECPrivateKey` DER (RFC 5915).
+pub fn P256Key.from_sec1_der(der: [u8]) -> P256Key fails { Error } {
+    let r: DerReader = DerReader.new(der)
+    let seq: DerItem = r.expect(der, DER_SEQUENCE)?
+    r.finish()?
+    let inner: DerReader = r.enter(seq)?
+    let ver_item: DerItem = inner.expect(der, DER_INTEGER)?
+    let ver_bytes: [u8] = der_read_uint(der, ver_item)?
+    if ver_bytes.len() != 1 || ver_bytes[0] != 1u8 {
+        fail Error.InvalidKey { reason: "unsupported SEC1 ECPrivateKey version" }
+    }
+    let priv_item: DerItem = inner.expect(der, DER_OCTET_STRING)?
+    let scalar_bytes: [u8] = priv_item.body(der)
+    let key: P256Key = P256Key.from_bytes(scalar_bytes)?
+
+    // Optional [0] parameters (curve OID)
+    if inner.peek(der) is .Some(t) && t == der_context_tag(0u8, true) {
+        let param_wrap: DerItem = inner.next(der)?
+        let pr: DerReader = inner.enter(param_wrap)?
+        let oid_item: DerItem = pr.expect(der, DER_OID)?
+        pr.finish()?
+        if !std.bytes.eq(oid_item.body(der), OID_PRIME256V1) {
+            fail Error.InvalidKey { reason: "SEC1 key curve is not P-256 (prime256v1)" }
+        }
+    }
+    // Optional [1] publicKey
+    if inner.peek(der) is .Some(t) && t == der_context_tag(1u8, true) {
+        let pub_wrap: DerItem = inner.next(der)?
+        let pr: DerReader = inner.enter(pub_wrap)?
+        let bits_item: DerItem = pr.expect(der, DER_BIT_STRING)?
+        pr.finish()?
+        let embedded_pub: [u8] = der_read_bit_string(der, bits_item)?
+        if !std.bytes.eq(embedded_pub, key.public_point) {
+            fail Error.InvalidKey { reason: "SEC1 embedded public key does not match private scalar" }
+        }
+    }
+    inner.finish()?
+    key
+}
+
+/// Parses a P-256 private key from unencrypted PKCS#8 `PrivateKeyInfo` DER (RFC 5958).
+pub fn P256Key.from_pkcs8_der(der: [u8]) -> P256Key fails { Error } {
+    let r: DerReader = DerReader.new(der)
+    let seq: DerItem = r.expect(der, DER_SEQUENCE)?
+    r.finish()?
+    let inner: DerReader = r.enter(seq)?
+    let ver_item: DerItem = inner.expect(der, DER_INTEGER)?
+    let ver_bytes: [u8] = der_read_uint(der, ver_item)?
+    if ver_bytes.len() != 1 || ver_bytes[0] != 0u8 {
+        fail Error.InvalidKey { reason: "unsupported PKCS#8 PrivateKeyInfo version" }
+    }
+    let alg_item: DerItem = inner.expect(der, DER_SEQUENCE)?
+    let ar: DerReader = inner.enter(alg_item)?
+    let alg_oid: DerItem = ar.expect(der, DER_OID)?
+    let curve_oid: DerItem = ar.expect(der, DER_OID)?
+    ar.finish()?
+    if !std.bytes.eq(alg_oid.body(der), OID_EC_PUBLIC_KEY) {
+        fail Error.InvalidKey { reason: "PKCS#8 key is not id-ecPublicKey" }
+    }
+    if !std.bytes.eq(curve_oid.body(der), OID_PRIME256V1) {
+        fail Error.InvalidKey { reason: "PKCS#8 EC key curve is not P-256 (prime256v1)" }
+    }
+    let pk_oct: DerItem = inner.expect(der, DER_OCTET_STRING)?
+    // Skip optional attributes [0] if present
+    if inner.peek(der) is .Some(t) && t == der_context_tag(0u8, true) {
+        let _ = inner.next(der)?
+    }
+    inner.finish()?
+    P256Key.from_sec1_der(pk_oct.body(der))?
+}
+
+/// Parses a P-256 private key from either PKCS#8 (`PRIVATE KEY`) or SEC 1 (`EC PRIVATE KEY`) PEM.
+pub fn P256Key.from_pem(pem_text: str) -> P256Key fails { Error } {
+    let block: PemBlock = pem_decode(pem_text)?
+    if block.label == "PRIVATE KEY" {
+        return P256Key.from_pkcs8_der(block.der.view_of())?
+    }
+    if block.label == "EC PRIVATE KEY" {
+        return P256Key.from_sec1_der(block.der.view_of())?
+    }
+    fail Error.InvalidKey { reason: "unsupported private key PEM label: ${block.label}" }
+}

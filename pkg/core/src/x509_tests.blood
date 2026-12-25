@@ -1,0 +1,126 @@
+namespace acme.core
+
+/// Builds a minimal syntactically valid DER X.509 v3 certificate for testing validity & SAN parsing.
+priv fn build_test_cert_der(nb_tag: u8, nb_str: str, na_tag: u8, na_str: str, dns_sans: Vec<str>) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let cert: u64 = der_open(mut out, DER_SEQUENCE)
+    let tbs: u64 = der_open(mut out, DER_SEQUENCE)
+    // [0] EXPLICIT v3 (2)
+    out.push_bytes([0xa0u8, 0x03u8, 0x02u8, 0x01u8, 0x02u8])
+    // serialNumber
+    der_push_u64(mut out, 42)?
+    // signature AlgorithmIdentifier (empty seq for synthetic parser test)
+    out.push_bytes([0x30u8, 0x00u8])
+    // issuer
+    out.push_bytes([0x30u8, 0x00u8])
+    // validity
+    let val: u64 = der_open(mut out, DER_SEQUENCE)
+    der_push_tlv(mut out, nb_tag, nb_str)?
+    der_push_tlv(mut out, na_tag, na_str)?
+    der_close(mut out, val)?
+    // subject
+    out.push_bytes([0x30u8, 0x00u8])
+    // spki
+    out.push_bytes([0x30u8, 0x00u8])
+    // [3] extensions with SAN
+    if !dns_sans.is_empty() {
+        let ext_wrap: u64 = der_open(mut out, der_context_tag(3u8, true))
+        let exts: u64 = der_open(mut out, DER_SEQUENCE)
+        let san_ext: u64 = der_open(mut out, DER_SEQUENCE)
+        der_push_oid(mut out, [0x55u8, 0x1du8, 0x11u8])?
+        let oct: u64 = der_open(mut out, DER_OCTET_STRING)
+        let gn: u64 = der_open(mut out, DER_SEQUENCE)
+        for name in dns_sans {
+            der_push_tlv(mut out, der_context_tag(2u8, false), name)?
+        }
+        der_close(mut out, gn)?
+        der_close(mut out, oct)?
+        der_close(mut out, san_ext)?
+        der_close(mut out, exts)?
+        der_close(mut out, ext_wrap)?
+    }
+    der_close(mut out, tbs)?
+    // signatureAlgorithm + signatureValue
+    out.push_bytes([0x30u8, 0x00u8])
+    der_push_bit_string(mut out, [0x01u8, 0x02u8])?
+    der_close(mut out, cert)?
+    out.into_vec()
+}
+
+test "X.509 parser extracts UTCTime and GeneralizedTime validity and DNS SANs" {
+    // 2026-01-01T00:00:00Z = 1767225600, 2026-04-01T00:00:00Z = 1775001600 (90 days later)
+    let der: Vec<u8> = build_test_cert_der(
+        DER_UTC_TIME,
+        "260101000000Z",
+        DER_UTC_TIME,
+        "260401000000Z",
+        ["example.com", "www.example.com"],
+    )?
+    let info: CertInfo = parse_cert_der(der.view_of())?
+    assert info.not_before == 1_767_225_600
+    assert info.not_after == 1_775_001_600
+    assert info.dns_names == ["example.com", "www.example.com"]
+
+    // GeneralizedTime (>= 2050)
+    let der_gen: Vec<u8> = build_test_cert_der(
+        DER_GENERALIZED_TIME,
+        "20500101000000Z",
+        DER_GENERALIZED_TIME,
+        "20510101000000Z",
+        [],
+    )?
+    let info_gen: CertInfo = parse_cert_der(der_gen.view_of())?
+    assert info_gen.not_after - info_gen.not_before == 365 * 86_400
+}
+
+test "renewal helper decides renewal accurately at the 30-day boundary" {
+    let der: Vec<u8> = build_test_cert_der(
+        DER_UTC_TIME,
+        "260101000000Z",
+        DER_UTC_TIME,
+        "260401000000Z",
+        ["example.com"],
+    )?
+    let pem: str = pem_encode("CERTIFICATE", der.view_of())
+    let info: CertInfo = parse_cert_pem(pem)?
+    let not_after: i64 = info.not_after
+
+    // 31 days remaining -> no renewal needed
+    assert !needs_renewal(info, not_after - 31 * 86_400)
+    assert !pem_needs_renewal(pem, not_after - 31 * 86_400)?
+
+    // 30 days + 1 second remaining -> no renewal needed
+    assert !needs_renewal(info, not_after - DEFAULT_RENEWAL_WINDOW_SECONDS - 1)
+
+    // Exactly 30 days remaining -> renewal needed
+    assert needs_renewal(info, not_after - DEFAULT_RENEWAL_WINDOW_SECONDS)
+    assert pem_needs_renewal(pem, not_after - DEFAULT_RENEWAL_WINDOW_SECONDS)?
+
+    // Already expired -> renewal needed and remaining_seconds is negative
+    assert remaining_seconds(info, not_after + 60) == -60
+    assert needs_renewal(info, not_after + 60)
+
+    // Custom 7-day window
+    assert !needs_renewal(info, not_after - 10 * 86_400, 7 * 86_400)
+    assert needs_renewal(info, not_after - 5 * 86_400, 7 * 86_400)
+}
+
+test "X.509 parser rejects inverted validity and invalid dates" {
+    let inverted: Vec<u8> = build_test_cert_der(
+        DER_UTC_TIME,
+        "260401000000Z",
+        DER_UTC_TIME,
+        "260101000000Z",
+        [],
+    )?
+    assert (try parse_cert_der(inverted.view_of())) is .Err(Error.InvalidCertificate { .. })
+
+    let bad_date: Vec<u8> = build_test_cert_der(
+        DER_UTC_TIME,
+        "260230000000Z",
+        DER_UTC_TIME,
+        "260401000000Z",
+        [],
+    )?
+    assert (try parse_cert_der(bad_date.view_of())) is .Err(Error.InvalidCertificate { .. })
+}

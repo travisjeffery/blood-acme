@@ -1,0 +1,33 @@
+namespace acme.core
+
+test "HTTP-01 key authorization and DNS-01 digest match RFC 8555 and RFC 7638 vectors" {
+    let rsa: Jwk = Jwk.Rsa {
+        n: "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw",
+        e: "AQAB",
+    }
+    let token: str = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"
+    assert key_authorization(token, rsa)? == "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA.NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+    assert dns01_digest(token, rsa)? == "ZTRx1Ckl1-tM05o5zaizTTA0yUy5AGereMgSNWC6Ll8"
+    assert http01_path(token)? == "/.well-known/acme-challenge/evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"
+    assert http01_extract_token("/.well-known/acme-challenge/evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA") == .Some(token)
+}
+
+test "DNS-01 record name strips wildcard prefix and trailing dot" {
+    assert dns01_record_name("example.com")? == "_acme-challenge.example.com"
+    assert dns01_record_name("*.example.com")? == "_acme-challenge.example.com"
+    assert dns01_record_name("example.com.")? == "_acme-challenge.example.com"
+    assert dns01_record_name("*.sub.example.com.")? == "_acme-challenge.sub.example.com"
+    assert (try dns01_record_name("")) is .Err(Error.InvalidProtocol { .. })
+    assert (try dns01_record_name("*.")) is .Err(Error.InvalidProtocol { .. })
+}
+
+test "challenge token validation blocks path traversal and non-base64url bytes" {
+    assert (try validate_challenge_token("")) is .Err(Error.InvalidToken { .. })
+    assert (try validate_challenge_token("../etc/passwd")) is .Err(Error.InvalidToken { .. })
+    assert (try validate_challenge_token("foo/bar")) is .Err(Error.InvalidToken { .. })
+    assert (try validate_challenge_token("foo.bar")) is .Err(Error.InvalidToken { .. })
+    assert (try validate_challenge_token("abc=")) is .Err(Error.InvalidToken { .. })
+    assert (try validate_challenge_token("has space")) is .Err(Error.InvalidToken { .. })
+    assert http01_extract_token("/.well-known/acme-challenge/../secret") is .None
+    assert http01_extract_token("/other/path") is .None
+}

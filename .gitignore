@@ -1,0 +1,11 @@
+.blood/
+.blood-db/
+/target/
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+.DS_Store
+.env
+.env.*

@@ -1,0 +1,239 @@
+namespace acme.core
+
+/// Flattened JWS JSON Serialization (RFC 7515 §7.2.2) required by ACME (RFC 8555 §6.2).
+@derive(Eq, Show, std.Json)
+pub struct FlattenedJws {
+    /// Base64url-encoded UTF-8 JSON protected header.
+    pub protected: str
+    /// Base64url-encoded payload (`""` for POST-as-GET per RFC 8555 §6.3).
+    pub payload: str
+    /// Base64url-encoded signature bytes (64-byte `R || S` for ES256).
+    pub signature: str
+}
+
+/// Decoded ACME JWS protected header fields (RFC 8555 §6.2).
+@derive(Eq, Show)
+pub struct ProtectedHeader {
+    /// Signature algorithm (`"ES256"`, `"RS256"`, etc.).
+    pub alg: str
+    /// Anti-replay nonce from the ACME server.
+    pub nonce: str
+    /// Exact target request URL.
+    pub url: str
+    /// Embedded JWK (used for `newAccount` and `revokeCert` with cert key).
+    pub jwk: Option<Jwk>
+    /// Account URL key ID (used for all post-registration authenticated requests).
+    pub kid: Option<str>
+}
+
+/// Appends a JSON-escaped quoted string to `out`.
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let encoded: str = std.json.encode<str>(s)
+    out.push_str(encoded)
+}
+
+/// Builds the JSON protected header with an embedded `jwk` (RFC 8555 §6.2, `newAccount`).
+pub fn build_protected_header_jwk(alg: str, nonce: str, url: str, jwk: Jwk) -> str fails { Error } {
+    if alg.is_empty() || url.is_empty() {
+        fail Error.InvalidJws { reason: "JWS protected header alg and url must be non-empty" }
+    }
+    let jwk_json: str = jwk.canonical_json()?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(alg.len() + nonce.len() + url.len() + jwk_json.len() + 64)
+    out.push_str(r#"{"alg":"#)
+    push_json_str(mut out, alg)
+    out.push_str(r#","jwk":"#)
+    out.push_str(jwk_json)
+    if !nonce.is_empty() {
+        out.push_str(r#","nonce":"#)
+        push_json_str(mut out, nonce)
+    }
+    out.push_str(r#","url":"#)
+    push_json_str(mut out, url)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Parameters for building a `kid`-authenticated ACME JWS protected header (RFC 8555 §6.2).
+@derive(Eq, Show)
+pub struct KidHeader {
+    /// JWS signature algorithm (e.g. `"ES256"`, `"RS256"`).
+    pub alg: str
+    /// Account URL (`kid`) returned in `Location` by `newAccount`.
+    pub kid: str
+    /// Anti-replay nonce from the ACME server.
+    pub nonce: str
+    /// Exact target ACME request URL.
+    pub url: str
+}
+
+/// Builds the JSON protected header with an account `kid` URL (RFC 8555 §6.2).
+pub fn build_protected_header_kid(hdr: KidHeader) -> str fails { Error } {
+    if hdr.alg.is_empty() || hdr.url.is_empty() || hdr.kid.is_empty() {
+        fail Error.InvalidJws { reason: "JWS protected header alg, url, and kid must be non-empty" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hdr.alg.len() + hdr.nonce.len() + hdr.url.len() + hdr.kid.len() + 64)
+    out.push_str(r#"{"alg":"#)
+    push_json_str(mut out, hdr.alg)
+    out.push_str(r#","kid":"#)
+    push_json_str(mut out, hdr.kid)
+    if !hdr.nonce.is_empty() {
+        out.push_str(r#","nonce":"#)
+        push_json_str(mut out, hdr.nonce)
+    }
+    out.push_str(r#","url":"#)
+    push_json_str(mut out, hdr.url)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Builds and signs a flattened JWS JSON object using a caller-supplied signing callback.
+///
+/// `sign_fn` receives the ASCII JWS signing input `base64url(protected) || "." || base64url(payload)`
+/// and returns the raw signature bytes. Pass an empty `payload_json` for POST-as-GET (RFC 8555 §6.3).
+pub fn sign_jws_with(
+    protected_json: str,
+    payload_json: [u8],
+    sign_fn: [u8] -> Vec<u8> fails E,
+) -> FlattenedJws fails { Error, E } {
+    let protected_b64: str = base64url_encode(protected_json)
+    let payload_b64: str = if payload_json.len() == 0 { "" } else { base64url_encode(payload_json) }
+    let signing_input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(protected_b64.len() + 1 + payload_b64.len())
+    signing_input.push_str(protected_b64)
+    signing_input.push_byte('.')
+    signing_input.push_str(payload_b64)
+    let sig_bytes: Vec<u8> = sign_fn(signing_input.view_of())?
+    let signature_b64: str = base64url_encode(sig_bytes.view_of())
+    FlattenedJws {
+        protected: protected_b64,
+        payload: payload_b64,
+        signature: signature_b64,
+    }
+}
+
+/// Signs an ACME JWS request with ES256 and an embedded `jwk` header (e.g., `newAccount`).
+pub fn sign_jws_jwk(key: P256Key, nonce: str, url: str, payload_json: [u8]) -> FlattenedJws fails { Error } {
+    let jwk: Jwk = Jwk.from_p256_key(key)
+    let protected_json: str = build_protected_header_jwk("ES256", nonce, url, jwk)?
+    sign_jws_with(protected_json, payload_json) { input =>
+        let raw: [u8; 64] = key.sign_message_raw(input)
+        let v: Vec<u8> = Vec.with_capacity<u8>(64)
+        v.push_bytes(raw)
+        v
+    }?
+}
+
+/// Signs an ACME JWS request with ES256 and an account `kid` URL (post-registration requests).
+///
+/// Pass empty bytes (`b""`) as `payload_json` for RFC 8555 §6.3 POST-as-GET requests.
+pub fn sign_jws_kid(key: P256Key, kid: str, nonce: str, url: str, payload_json: [u8]) -> FlattenedJws fails { Error } {
+    let protected_json: str = build_protected_header_kid(KidHeader {
+        alg: "ES256",
+        kid: kid.clone(),
+        nonce: nonce.clone(),
+        url: url.clone(),
+    })?
+    sign_jws_with(protected_json, payload_json) { input =>
+        let raw: [u8; 64] = key.sign_message_raw(input)
+        let v: Vec<u8> = Vec.with_capacity<u8>(64)
+        v.push_bytes(raw)
+        v
+    }?
+}
+
+/// Serializes a [[FlattenedJws]] to its RFC 7515 JSON string (`application/jose+json`).
+pub fn FlattenedJws.to_json(jws: FlattenedJws) -> str {
+    std.json.encode<FlattenedJws>(jws)
+}
+
+/// Parses a flattened JWS JSON string (`application/jose+json`).
+pub fn FlattenedJws.from_json(json_text: str) -> FlattenedJws fails { Error } {
+    try {
+        std.json.decode<FlattenedJws>(json_text)?
+    } catch {
+        std.json.Bad { .. } => fail Error.InvalidJws { reason: "malformed flattened JWS JSON" }
+    }
+}
+
+/// Decodes and validates the protected header of a [[FlattenedJws]], enforcing RFC 8555 §6.2
+/// mutual exclusion of `jwk` and `kid`.
+pub fn parse_protected_header(protected_b64: str) -> ProtectedHeader fails { Error } {
+    let raw: Vec<u8> = base64url_decode(protected_b64)?
+    let cursor: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let alg: str = try { cursor.field("alg")?.as_str()? } catch {
+        std.json.Bad { .. } => fail Error.InvalidJws { reason: "missing or invalid protected header 'alg'" }
+    }
+    let url: str = try { cursor.field("url")?.as_str()? } catch {
+        std.json.Bad { .. } => fail Error.InvalidJws { reason: "missing or invalid protected header 'url'" }
+    }
+    let nonce: str = try { cursor.opt_str("nonce")? ?? "" } catch {
+        std.json.Bad { .. } => fail Error.InvalidJws { reason: "invalid protected header 'nonce'" }
+    }
+    let kid: Option<str> = try { cursor.opt_str("kid")? } catch {
+        std.json.Bad { .. } => fail Error.InvalidJws { reason: "invalid protected header 'kid'" }
+    }
+    let jwk_cursor: Option<std.json.Cursor> = try { cursor.opt_field("jwk")? } catch {
+        std.json.Bad { .. } => fail Error.InvalidJws { reason: "invalid protected header 'jwk'" }
+    }
+    let jwk: Option<Jwk> = match jwk_cursor {
+        .Some(jc) => .Some(parse_jwk_cursor(jc)?)
+        .None => .None
+    }
+    if jwk is .Some(_) && kid is .Some(_) {
+        fail Error.InvalidJws { reason: "protected header must not contain both 'jwk' and 'kid'" }
+    }
+    if jwk is .None && kid is .None {
+        fail Error.InvalidJws { reason: "protected header must contain either 'jwk' or 'kid'" }
+    }
+    ProtectedHeader { alg, nonce, url, jwk, kid }
+}
+
+priv fn parse_jwk_cursor(jc: std.json.Cursor) -> Jwk fails { Error } {
+    let kty: str = try { jc.field("kty")?.as_str()? } catch {
+        std.json.Bad { .. } => fail Error.InvalidJws { reason: "missing JWK 'kty'" }
+    }
+    if kty == "EC" {
+        let crv: str = try { jc.field("crv")?.as_str()? } catch {
+            std.json.Bad { .. } => fail Error.InvalidJws { reason: "missing EC JWK 'crv'" }
+        }
+        let x: str = try { jc.field("x")?.as_str()? } catch {
+            std.json.Bad { .. } => fail Error.InvalidJws { reason: "missing EC JWK 'x'" }
+        }
+        let y: str = try { jc.field("y")?.as_str()? } catch {
+            std.json.Bad { .. } => fail Error.InvalidJws { reason: "missing EC JWK 'y'" }
+        }
+        return Jwk.Ec { crv, x, y }
+    }
+    if kty == "RSA" {
+        let n: str = try { jc.field("n")?.as_str()? } catch {
+            std.json.Bad { .. } => fail Error.InvalidJws { reason: "missing RSA JWK 'n'" }
+        }
+        let e: str = try { jc.field("e")?.as_str()? } catch {
+            std.json.Bad { .. } => fail Error.InvalidJws { reason: "missing RSA JWK 'e'" }
+        }
+        return Jwk.Rsa { n, e }
+    }
+    fail Error.InvalidJws { reason: "unsupported JWK kty: $kty" }
+}
+
+/// Verifies an ES256 [[FlattenedJws]] signature against the uncompressed P-256 public point
+/// `pub_uncompressed` (`0x04 || X || Y`) and returns the decoded protected header and raw payload
+/// bytes.
+pub fn verify_jws_es256(jws: FlattenedJws, pub_uncompressed: [u8]) -> (ProtectedHeader, Vec<u8>) fails { Error } {
+    let header: ProtectedHeader = parse_protected_header(jws.protected)?
+    if header.alg != "ES256" {
+        fail Error.InvalidJws { reason: "expected ES256 alg, got ${header.alg}" }
+    }
+    let sig_raw: Vec<u8> = base64url_decode(jws.signature)?
+    if sig_raw.len() != 64 {
+        fail Error.InvalidSignature { reason: "ES256 JWS signature must decode to 64 bytes" }
+    }
+    let signing_input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(jws.protected.len() + 1 + jws.payload.len())
+    signing_input.push_str(jws.protected)
+    signing_input.push_byte('.')
+    signing_input.push_str(jws.payload)
+    if !p256_verify_message_raw(pub_uncompressed, signing_input.view_of(), sig_raw.view_of()) {
+        fail Error.InvalidSignature { reason: "ES256 JWS signature verification failed" }
+    }
+    let payload: Vec<u8> = if jws.payload.is_empty() { [] } else { base64url_decode(jws.payload)? }
+    (header, payload)
+}

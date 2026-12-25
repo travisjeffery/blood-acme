@@ -1,0 +1,123 @@
+namespace acme
+
+/// Let's Encrypt ACME v2 staging directory URL (recommended default for development and testing).
+pub const LETS_ENCRYPT_STAGING_URL: str = acme.core.LETS_ENCRYPT_STAGING_URL
+
+/// Let's Encrypt ACME v2 production directory URL.
+pub const LETS_ENCRYPT_PRODUCTION_URL: str = acme.core.LETS_ENCRYPT_PRODUCTION_URL
+
+/// Generates a fresh NIST P-256 (ES256) private key using OS cryptographic randomness
+/// (`std.sys.Random`) with rejection sampling into `[1, n-1]`.
+pub fn generate_p256_key() -> acme.core.P256Key needs { std.sys.Random } fails { Error } {
+    for _ in 0u64..128u64 {
+        let raw: Vec<u8> = try {
+            std.sys.Random.bytes(32)?
+        } catch {
+            e => fail Error.Random { detail: "OS CSPRNG error: $e" }
+        }
+        if raw.len() != 32 {
+            std.crypto.Wipe.wipe_in_place(mut raw)
+            fail Error.Random { detail: "OS CSPRNG returned short read" }
+        }
+        let arr: [u8; 32] = [0u8; 32]
+        let _ = std.slice.copy_bytes(mut arr, raw.view_of())
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        if acme.core.p256_scalar_valid(arr) {
+            let res: Result<acme.core.P256Key, acme.core.Error> = try {
+                .Ok(acme.core.P256Key.from_array(arr)?)
+            } catch {
+                e => .Err(e)
+            }
+            std.mem.volatile_zero_slice(mut arr)
+            match res {
+                .Ok(k) => return k
+                .Err(e) => fail wrap_core(e)
+            }
+        }
+        std.mem.volatile_zero_slice(mut arr)
+    }
+    fail Error.Random { detail: "failed to sample valid P-256 scalar after 128 attempts" }
+}
+
+/// Saves a P-256 key to `path` as unencrypted PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`).
+pub fn save_key_pem(path: str, key: acme.core.P256Key) needs { std.sys.Fs } fails { Error } {
+    let pem: str = key.to_pkcs8_pem()
+    try {
+        std.sys.write_text(path, pem)?
+    } catch {
+        e => {
+            std.text.zeroize(mut pem)
+            fail wrap_io(e)
+        }
+    }
+    std.text.zeroize(mut pem)
+}
+
+/// Loads a P-256 private key from a PKCS#8 or SEC 1 PEM file at `path`.
+pub fn load_key_pem(path: str) -> acme.core.P256Key needs { std.sys.Fs } fails { Error } {
+    let pem: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail Error.Io { path: p, detail: "$kind" }
+        std.Malformed { .. } => fail Error.Core(acme.core.Error.InvalidPem { reason: "key file is not valid UTF-8" })
+    }
+    let res: Result<acme.core.P256Key, acme.core.Error> = try {
+        .Ok(acme.core.P256Key.from_pem(pem)?)
+    } catch {
+        e => .Err(e)
+    }
+    std.text.zeroize(mut pem)
+    match res {
+        .Ok(k) => k
+        .Err(e) => fail wrap_core(e)
+    }
+}
+
+/// Loads an existing P-256 key from `path` if the file exists, or generates a new key, writes it to
+/// `path`, and returns it.
+pub fn load_or_generate_key(path: str) -> acme.core.P256Key needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    if exists {
+        return load_key_pem(path)?
+    }
+    let key: acme.core.P256Key = generate_p256_key()?
+    save_key_pem(path, key)?
+    key
+}
+
+/// Saves a PEM certificate chain to `path`.
+pub fn save_cert_pem(path: str, cert_pem: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.write_text(path, cert_pem)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+/// Loads a PEM certificate chain from `path`.
+pub fn load_cert_pem(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail Error.Io { path: p, detail: "$kind" }
+        std.Malformed { .. } => fail Error.Core(acme.core.Error.InvalidPem { reason: "certificate file is not valid UTF-8" })
+    }
+}
+
+/// Checks whether the leaf certificate in `cert_pem` should be renewed right now according to
+/// `std.sys.Clock` and `renew_before_seconds` (defaults to 30 days).
+pub fn cert_needs_renewal_now(
+    cert_pem: str,
+    renew_before_seconds: i64 = acme.core.DEFAULT_RENEWAL_WINDOW_SECONDS,
+) -> bool needs { std.sys.Clock } fails { Error } {
+    let now_s: i64 = std.time.wall_ns() / 1_000_000_000
+    try {
+        acme.core.pem_needs_renewal(cert_pem, now_s, renew_before_seconds)?
+    } catch {
+        e => fail wrap_core(e)
+    }
+}

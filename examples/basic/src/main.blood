@@ -1,0 +1,94 @@
+namespace acme_example
+
+/// Runnable demonstration of `blood-acme` v0.1.0.
+///
+/// By default runs an offline self-contained walkthrough (key generation, RFC 7638 JWK thumbprint,
+/// HTTP-01 & DNS-01 key authorizations, PKCS#10 CSR generation and verification, JWS signing).
+/// Pass `--staging-directory` to fetch the live Let's Encrypt staging directory URL over HTTPS.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run()?
+            0u8
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("blood-acme example I/O error ($path): $kind")
+                1u8
+            }
+            e => {
+                std.sys.Stdio.eprintln("blood-acme example error: $e")
+                1u8
+            }
+        }
+    }
+}
+
+priv fn run() needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.TlsRoots } fails { acme.Error, std.sys.IoError } {
+    let args: Vec<str> = std.os.args()
+    let fetch_live: bool = args.len() > 0 && args[0] == "--staging-directory"
+    let print_csr: bool = args.len() > 0 && args[0] == "--print-csr"
+    let print_key: bool = args.len() > 0 && args[0] == "--print-key"
+
+    // 1. Generate a fresh P-256 account key and compute its RFC 7638 JWK thumbprint.
+    let account_key: acme.core.P256Key = acme.generate_p256_key()?
+    defer account_key.wipe()
+
+    let jwk: acme.core.Jwk = acme.core.Jwk.from_p256_key(account_key)
+    let thumbprint: str = try { jwk.thumbprint_b64()? } catch { e => fail acme.Error.Core(e) }
+
+    // 2. Compute HTTP-01 key authorization and DNS-01 TXT digest for a sample token.
+    let sample_token: str = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"
+    let http01_path: str = try { acme.core.http01_path(sample_token)? } catch { e => fail acme.Error.Core(e) }
+    let key_auth: str = try { acme.core.key_authorization(sample_token, jwk)? } catch { e => fail acme.Error.Core(e) }
+    let dns01_name: str = try { acme.core.dns01_record_name("example.com")? } catch { e => fail acme.Error.Core(e) }
+    let dns01_txt: str = try { acme.core.dns01_digest(sample_token, jwk)? } catch { e => fail acme.Error.Core(e) }
+
+    // 3. Generate a separate domain key and build a DER + PEM PKCS#10 CSR with DNS SANs.
+    let domain_key: acme.core.P256Key = acme.generate_p256_key()?
+    defer domain_key.wipe()
+    let csr_req: acme.core.CsrRequest = acme.core.CsrRequest.for_dns_names(["example.com", "www.example.com"], true)
+    let csr_der: Vec<u8> = try { acme.core.build_csr_p256(csr_req, domain_key)? } catch { e => fail acme.Error.Core(e) }
+    let parsed_csr: acme.core.ParsedCsr = try { acme.core.verify_csr_p256_der(csr_der.view_of())? } catch { e => fail acme.Error.Core(e) }
+
+    // 4. Sign an example flattened JWS request (Let's Encrypt staging default URL).
+    let cfg: acme.ClientConfig = acme.ClientConfig.default()
+    let jws: acme.core.FlattenedJws = try {
+        acme.core.sign_jws_jwk(
+            account_key,
+            "example-replay-nonce",
+            cfg.directory_url,
+            std.bytes.of_str(r#"{"termsOfServiceAgreed":true}"#),
+        )?
+    } catch {
+        e => fail acme.Error.Core(e)
+    }
+
+    if print_csr {
+        std.sys.Stdio.write_out(acme.core.csr_to_pem(csr_der.view_of()))?
+        return
+    }
+    if print_key {
+        let pem: str = domain_key.to_pkcs8_pem()
+        std.sys.Stdio.write_out(pem)?
+        std.text.zeroize(mut pem)
+        return
+    }
+
+    std.sys.Stdio.write_out("blood-acme v0.1.0 example\n")?
+    std.sys.Stdio.write_out("default directory: ${cfg.directory_url}\n")?
+    std.sys.Stdio.write_out("account JWK thumbprint: $thumbprint\n")?
+    std.sys.Stdio.write_out("HTTP-01 path: $http01_path\n")?
+    std.sys.Stdio.write_out("HTTP-01 keyAuth: $key_auth\n")?
+    std.sys.Stdio.write_out("DNS-01 TXT: $dns01_name -> $dns01_txt\n")?
+    std.sys.Stdio.write_out("PKCS#10 CSR DER bytes: ${csr_der.len()} (verified SANs: ${parsed_csr.sans.len()})\n")?
+    std.sys.Stdio.write_out("JWS protected header len: ${jws.protected.len()}\n")?
+
+    if fetch_live {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+            let client: acme.Client = acme.Client.new(cfg, account_key)
+            let dir: acme.core.Directory = client.fetch_directory()?
+            std.sys.Stdio.write_out("live staging newNonce: ${dir.new_nonce}\n")?
+            std.sys.Stdio.write_out("live staging newOrder: ${dir.new_order}\n")?
+        }
+    }
+}

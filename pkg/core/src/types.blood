@@ -1,0 +1,820 @@
+namespace acme.core
+
+/// Let's Encrypt ACME v2 staging directory URL (recommended default for testing & development).
+pub const LETS_ENCRYPT_STAGING_URL: str = "https://acme-staging-v02.api.letsencrypt.org/directory"
+
+/// Let's Encrypt ACME v2 production directory URL.
+pub const LETS_ENCRYPT_PRODUCTION_URL: str = "https://acme-v02.api.letsencrypt.org/directory"
+
+/// ACME server directory endpoints (RFC 8555 §7.1.1).
+@derive(Eq, Show)
+pub struct Directory {
+    /// Endpoint for obtaining fresh anti-replay nonces (`HEAD`).
+    pub new_nonce: str
+    /// Endpoint for creating or looking up an account (`POST`).
+    pub new_account: str
+    /// Endpoint for submitting a new certificate order (`POST`).
+    pub new_order: str
+    /// Optional endpoint for pre-authorization (`POST`).
+    pub new_authz: Option<str> = .None
+    /// Endpoint for revoking a certificate (`POST`).
+    pub revoke_cert: Option<str> = .None
+    /// Endpoint for account key rollover (`POST`).
+    pub key_change: Option<str> = .None
+    /// Optional directory metadata (`termsOfService`, `website`, `caaIdentities`, etc.).
+    pub meta: Option<DirectoryMeta> = .None
+}
+
+/// Optional directory `meta` object (RFC 8555 §7.1.1).
+@derive(Eq, Show)
+pub struct DirectoryMeta {
+    /// URL of the CA's terms of service, if any.
+    pub terms_of_service: Option<str> = .None
+    /// URL of the CA's website, if any.
+    pub website: Option<str> = .None
+    /// CAA hostnames identifying the CA.
+    pub caa_identities: Vec<str> = []
+    /// Whether the CA requires External Account Binding (EAB).
+    pub external_account_required: bool = false
+}
+
+/// ACME identifier kind (RFC 8555 §9.7.7 + RFC 8738 IP identifiers).
+@derive(Copy, Eq, Hash, Show)
+pub enum IdentifierKind {
+    Dns
+    Ip
+}
+
+/// Subject identifier in an ACME order or authorization (RFC 8555 §7.1.3 / §7.1.4).
+@derive(Eq, Show)
+pub struct Identifier {
+    /// Identifier type (`dns` or `ip`).
+    pub kind: IdentifierKind
+    /// Identifier value (e.g. `"example.com"`, `"*.example.com"`, or `"192.0.2.1"`).
+    pub value: str
+}
+
+/// Convenience constructor for a DNS identifier.
+pub fn Identifier.dns(domain: str) -> Identifier {
+    Identifier { kind: .Dns, value: domain.clone() }
+}
+
+/// Convenience constructor for an IP identifier.
+pub fn Identifier.ip(addr: str) -> Identifier {
+    Identifier { kind: .Ip, value: addr.clone() }
+}
+
+/// Account status (RFC 8555 §7.1.6).
+@derive(Copy, Eq, Hash, Show)
+pub enum AccountStatus {
+    Valid
+    Deactivated
+    Revoked
+}
+
+/// ACME account resource (RFC 8555 §7.1.2).
+@derive(Eq, Show)
+pub struct Account {
+    /// Account URL (`kid`) from the `Location` response header.
+    pub url: str
+    /// Current account status.
+    pub status: AccountStatus
+    /// Contact URIs (e.g. `"mailto:ops@example.com"`).
+    pub contact: Vec<str> = []
+    /// Whether the terms of service were agreed to.
+    pub terms_of_service_agreed: bool = false
+    /// Optional URL for listing account orders.
+    pub orders: Option<str> = .None
+}
+
+/// Order status (RFC 8555 §7.1.6).
+@derive(Copy, Eq, Hash, Show)
+pub enum OrderStatus {
+    Pending
+    Ready
+    Processing
+    Valid
+    Invalid
+}
+
+/// ACME order resource (RFC 8555 §7.1.3).
+@derive(Eq, Show)
+pub struct Order {
+    /// Order URL (from `Location` header on `newOrder`, or the polled URL).
+    pub url: str = ""
+    /// Current order status.
+    pub status: OrderStatus
+    /// Optional RFC 3339 expiration timestamp of the order.
+    pub expires: Option<str> = .None
+    /// Identifiers requested in this order.
+    pub identifiers: Vec<Identifier> = []
+    /// URLs of authorizations that must be completed before finalizing.
+    pub authorizations: Vec<str> = []
+    /// URL to POST the DER CSR to once the order is `ready`.
+    pub finalize: str
+    /// URL of the issued certificate chain once the order is `valid`.
+    pub certificate: Option<str> = .None
+    /// Error returned by the server if the order transitioned to `invalid`.
+    pub error: Option<Problem> = .None
+}
+
+/// Authorization status (RFC 8555 §7.1.6).
+@derive(Copy, Eq, Hash, Show)
+pub enum AuthorizationStatus {
+    Pending
+    Valid
+    Invalid
+    Deactivated
+    Expired
+    Revoked
+}
+
+/// Challenge type (RFC 8555 §8.3, §8.4, RFC 8737 TLS-ALPN-01).
+@derive(Eq, Show)
+pub enum ChallengeKind {
+    Http01
+    Dns01
+    TlsAlpn01
+    Other(str)
+}
+
+/// Challenge status (RFC 8555 §7.1.6).
+@derive(Copy, Eq, Hash, Show)
+pub enum ChallengeStatus {
+    Pending
+    Processing
+    Valid
+    Invalid
+}
+
+/// One ACME challenge object inside an authorization (RFC 8555 §7.1.5).
+@derive(Eq, Show)
+pub struct Challenge {
+    /// Challenge type (`http-01`, `dns-01`, `tls-alpn-01`, or extension).
+    pub kind: ChallengeKind
+    /// URL to POST `{}` to trigger server-side validation.
+    pub url: str
+    /// Challenge token (base64url string).
+    pub token: str
+    /// Current challenge status.
+    pub status: ChallengeStatus
+    /// Optional RFC 3339 validation timestamp.
+    pub validated: Option<str> = .None
+    /// Optional problem document if the challenge failed.
+    pub error: Option<Problem> = .None
+}
+
+/// ACME authorization resource (RFC 8555 §7.1.4).
+@derive(Eq, Show)
+pub struct Authorization {
+    /// Identifier being authorized.
+    pub identifier: Identifier
+    /// Current authorization status.
+    pub status: AuthorizationStatus
+    /// Optional RFC 3339 expiration timestamp.
+    pub expires: Option<str> = .None
+    /// Available challenges for proving control over `identifier`.
+    pub challenges: Vec<Challenge> = []
+    /// Whether this authorization is for a wildcard domain.
+    pub wildcard: bool = false
+}
+
+/// Finds the first HTTP-01 challenge in `authz`, if offered.
+pub fn Authorization.http01_challenge(authz: Authorization) -> Option<Challenge> {
+    for c in authz.challenges {
+        if c.kind is .Http01 { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// Finds the first DNS-01 challenge in `authz`, if offered.
+pub fn Authorization.dns01_challenge(authz: Authorization) -> Option<Challenge> {
+    for c in authz.challenges {
+        if c.kind is .Dns01 { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// Standard ACME error URNs (RFC 8555 §6.7).
+@derive(Eq, Show)
+pub enum ProblemKind {
+    AccountDoesNotExist
+    AlreadyRevoked
+    BadCsr
+    BadNonce
+    BadPublicKey
+    BadRevocationReason
+    BadSignatureAlgorithm
+    Caa
+    Compound
+    Connection
+    Dns
+    ExternalAccountRequired
+    IncorrectResponse
+    InvalidContact
+    Malformed
+    OrderNotReady
+    RateLimited
+    RejectedIdentifier
+    ServerInternal
+    Tls
+    Unauthorized
+    UnsupportedContact
+    UnsupportedIdentifier
+    UserActionRequired
+    Other(str)
+}
+
+/// RFC 7807 / RFC 8555 §6.7 `application/problem+json` error document.
+@derive(Eq, Show)
+pub struct Problem {
+    /// Raw URN type string (e.g. `"urn:ietf:params:acme:error:badNonce"`).
+    pub r#type: str
+    /// Classified ACME problem kind.
+    pub kind: ProblemKind
+    /// Human-readable error detail from the server.
+    pub detail: str = ""
+    /// HTTP status code if included in the problem body.
+    pub status: Option<u16> = .None
+    /// Nested subproblems (RFC 8555 §6.7.1).
+    pub subproblems: Vec<Subproblem> = []
+}
+
+/// RFC 8555 §6.7.1 nested subproblem entry.
+@derive(Eq, Show)
+pub struct Subproblem {
+    /// Subproblem URN type string.
+    pub r#type: str
+    /// Classified problem kind.
+    pub kind: ProblemKind
+    /// Human-readable detail.
+    pub detail: str = ""
+    /// Optional offending identifier.
+    pub identifier: Option<Identifier> = .None
+}
+
+/// Returns whether `problem` is `urn:ietf:params:acme:error:badNonce`.
+pub fn Problem.is_bad_nonce(p: Problem) -> bool {
+    p.kind is .BadNonce
+}
+
+/// RFC 5280 §5.3.1 certificate revocation reason codes accepted by RFC 8555 §7.6.
+@derive(Copy, Eq, Hash, Show)
+pub enum RevocationReason {
+    Unspecified
+    KeyCompromise
+    CaCompromise
+    AffiliationChanged
+    Superseded
+    CessationOfOperation
+    CertificateHold
+    RemoveFromCrl
+    PrivilegeWithdrawn
+    AaCompromise
+}
+
+/// Returns the integer code for a [[RevocationReason]] per RFC 5280 §5.3.1.
+pub fn RevocationReason.code(r: RevocationReason) -> u8 {
+    match r {
+        .Unspecified => 0u8
+        .KeyCompromise => 1u8
+        .CaCompromise => 2u8
+        .AffiliationChanged => 3u8
+        .Superseded => 4u8
+        .CessationOfOperation => 5u8
+        .CertificateHold => 6u8
+        .RemoveFromCrl => 8u8
+        .PrivilegeWithdrawn => 9u8
+        .AaCompromise => 10u8
+    }
+}
+
+/// Parsed HTTP `Retry-After` header value (RFC 9110 §10.2.3).
+@derive(Copy, Eq, Show)
+pub enum RetryAfter {
+    /// Delay in whole seconds (`Retry-After: 3`).
+    DelaySeconds(u64)
+    /// Absolute UTC target time in Unix seconds (`Retry-After: Wed, 21 Oct 2015 07:28:00 GMT`).
+    HttpDateUnix(i64)
+}
+
+/// Computes the non-negative wait duration in seconds for `retry_after` relative to
+/// `now_unix_seconds`.
+pub fn RetryAfter.wait_seconds(ra: RetryAfter, now_unix_seconds: i64) -> u64 {
+    match ra {
+        .DelaySeconds(s) => s
+        .HttpDateUnix(target) => {
+            if target <= now_unix_seconds { 0 } else { (target - now_unix_seconds).to_u64() }
+        }
+    }
+}
+
+/// Classifies an RFC 8555 §6.7 ACME error URN string into a [[ProblemKind]].
+pub fn classify_problem_type(urn: str) -> ProblemKind {
+    if urn == "urn:ietf:params:acme:error:accountDoesNotExist" { return .AccountDoesNotExist }
+    if urn == "urn:ietf:params:acme:error:alreadyRevoked" { return .AlreadyRevoked }
+    if urn == "urn:ietf:params:acme:error:badCSR" { return .BadCsr }
+    if urn == "urn:ietf:params:acme:error:badNonce" { return .BadNonce }
+    if urn == "urn:ietf:params:acme:error:badPublicKey" { return .BadPublicKey }
+    if urn == "urn:ietf:params:acme:error:badRevocationReason" { return .BadRevocationReason }
+    if urn == "urn:ietf:params:acme:error:badSignatureAlgorithm" { return .BadSignatureAlgorithm }
+    if urn == "urn:ietf:params:acme:error:caa" { return .Caa }
+    if urn == "urn:ietf:params:acme:error:compound" { return .Compound }
+    if urn == "urn:ietf:params:acme:error:connection" { return .Connection }
+    if urn == "urn:ietf:params:acme:error:dns" { return .Dns }
+    if urn == "urn:ietf:params:acme:error:externalAccountRequired" { return .ExternalAccountRequired }
+    if urn == "urn:ietf:params:acme:error:incorrectResponse" { return .IncorrectResponse }
+    if urn == "urn:ietf:params:acme:error:invalidContact" { return .InvalidContact }
+    if urn == "urn:ietf:params:acme:error:malformed" { return .Malformed }
+    if urn == "urn:ietf:params:acme:error:orderNotReady" { return .OrderNotReady }
+    if urn == "urn:ietf:params:acme:error:rateLimited" { return .RateLimited }
+    if urn == "urn:ietf:params:acme:error:rejectedIdentifier" { return .RejectedIdentifier }
+    if urn == "urn:ietf:params:acme:error:serverInternal" { return .ServerInternal }
+    if urn == "urn:ietf:params:acme:error:tls" { return .Tls }
+    if urn == "urn:ietf:params:acme:error:unauthorized" { return .Unauthorized }
+    if urn == "urn:ietf:params:acme:error:unsupportedContact" { return .UnsupportedContact }
+    if urn == "urn:ietf:params:acme:error:unsupportedIdentifier" { return .UnsupportedIdentifier }
+    if urn == "urn:ietf:params:acme:error:userActionRequired" { return .UserActionRequired }
+    .Other(urn.clone())
+}
+
+/// Parses an RFC 8555 §7.1.1 directory JSON document.
+pub fn parse_directory(json_bytes: [u8]) -> Directory fails { Error } {
+    let c: std.json.Cursor = std.json.Cursor.new(json_bytes)
+    let new_nonce: str = req_str(c, "newNonce", "directory")?
+    let new_account: str = req_str(c, "newAccount", "directory")?
+    let new_order: str = req_str(c, "newOrder", "directory")?
+    let new_authz: Option<str> = opt_str_field(c, "newAuthz", "directory")?
+    let revoke_cert: Option<str> = opt_str_field(c, "revokeCert", "directory")?
+    let key_change: Option<str> = opt_str_field(c, "keyChange", "directory")?
+    let meta: Option<DirectoryMeta> = match opt_obj_field(c, "meta", "directory")? {
+        .Some(mc) => .Some(parse_directory_meta(mc)?)
+        .None => .None
+    }
+    Directory { new_nonce, new_account, new_order, new_authz, revoke_cert, key_change, meta }
+}
+
+priv fn parse_directory_meta(c: std.json.Cursor) -> DirectoryMeta fails { Error } {
+    let terms_of_service: Option<str> = opt_str_field(c, "termsOfService", "directory.meta")?
+    let website: Option<str> = opt_str_field(c, "website", "directory.meta")?
+    let caa_identities: Vec<str> = opt_str_array(c, "caaIdentities", "directory.meta")?
+    let external_account_required: bool = try { c.opt_bool("externalAccountRequired")? ?? false } catch {
+        std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "invalid externalAccountRequired in directory.meta" }
+    }
+    DirectoryMeta { terms_of_service, website, caa_identities, external_account_required }
+}
+
+/// Parses an RFC 8555 §7.1.2 account JSON document, attaching `account_url` (from `Location`).
+pub fn parse_account(json_bytes: [u8], account_url: str) -> Account fails { Error } {
+    let c: std.json.Cursor = std.json.Cursor.new(json_bytes)
+    let status_str: str = req_str(c, "status", "account")?
+    let status: AccountStatus = if status_str == "valid" {
+        .Valid
+    } else if status_str == "deactivated" {
+        .Deactivated
+    } else if status_str == "revoked" {
+        .Revoked
+    } else {
+        fail Error.InvalidProtocol { reason: "unknown account status: $status_str" }
+    }
+    let contact: Vec<str> = opt_str_array(c, "contact", "account")?
+    let tos: bool = try { c.opt_bool("termsOfServiceAgreed")? ?? false } catch {
+        std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "invalid termsOfServiceAgreed in account" }
+    }
+    let orders: Option<str> = opt_str_field(c, "orders", "account")?
+    Account {
+        url: account_url.clone(),
+        status,
+        contact,
+        terms_of_service_agreed: tos,
+        orders,
+    }
+}
+
+/// Parses an RFC 8555 §7.1.3 order JSON document, attaching `order_url`.
+pub fn parse_order(json_bytes: [u8], order_url: str = "") -> Order fails { Error } {
+    let c: std.json.Cursor = std.json.Cursor.new(json_bytes)
+    let status_str: str = req_str(c, "status", "order")?
+    let status: OrderStatus = parse_order_status(status_str)?
+    let expires: Option<str> = opt_str_field(c, "expires", "order")?
+    let identifiers: Vec<Identifier> = parse_identifiers_field(c, "order")?
+    let authorizations: Vec<str> = opt_str_array(c, "authorizations", "order")?
+    let finalize: str = req_str(c, "finalize", "order")?
+    let certificate: Option<str> = opt_str_field(c, "certificate", "order")?
+    let error: Option<Problem> = match opt_obj_field(c, "error", "order")? {
+        .Some(ec) => .Some(parse_problem_cursor(ec)?)
+        .None => .None
+    }
+    Order {
+        url: order_url.clone(),
+        status,
+        expires,
+        identifiers,
+        authorizations,
+        finalize,
+        certificate,
+        error,
+    }
+}
+
+/// Parses an RFC 8555 §7.1.4 authorization JSON document.
+pub fn parse_authorization(json_bytes: [u8]) -> Authorization fails { Error } {
+    let c: std.json.Cursor = std.json.Cursor.new(json_bytes)
+    let id_c: std.json.Cursor = try { c.field("identifier")? } catch {
+        std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "missing 'identifier' in authorization" }
+    }
+    let identifier: Identifier = parse_identifier_cursor(id_c)?
+    let status_str: str = req_str(c, "status", "authorization")?
+    let status: AuthorizationStatus = parse_authz_status(status_str)?
+    let expires: Option<str> = opt_str_field(c, "expires", "authorization")?
+    let wildcard: bool = try { c.opt_bool("wildcard")? ?? false } catch {
+        std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "invalid 'wildcard' in authorization" }
+    }
+    let challenges: Vec<Challenge> = []
+    let ch_opt: Option<std.json.Cursor> = try { c.opt_field("challenges")? } catch {
+        std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "invalid 'challenges' in authorization" }
+    }
+    if ch_opt is .Some(arr) {
+        let cur: std.json.Cursor = arr
+        loop {
+            let elem: Option<std.json.Cursor> = try { cur.next_elem()? } catch {
+                std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "malformed challenge array element" }
+            }
+            let .Some(ec) = elem else { break }
+            challenges.push(parse_challenge_cursor(ec)?)
+        }
+    }
+    Authorization { identifier, status, expires, challenges, wildcard }
+}
+
+/// Parses an RFC 8555 §7.1.5 challenge JSON document.
+pub fn parse_challenge(json_bytes: [u8]) -> Challenge fails { Error } {
+    parse_challenge_cursor(std.json.Cursor.new(json_bytes))?
+}
+
+/// Parses an RFC 7807 / RFC 8555 §6.7 `application/problem+json` document.
+pub fn parse_problem(json_bytes: [u8]) -> Problem fails { Error } {
+    parse_problem_cursor(std.json.Cursor.new(json_bytes))?
+}
+
+/// Options for ACME account registration or lookup (`POST newAccount`, RFC 8555 §7.3).
+@derive(Eq, Show)
+pub struct AccountOptions {
+    /// Contact URIs (e.g. `["mailto:ops@example.com"]`).
+    pub contacts: Vec<str> = []
+    /// Whether the caller agrees to the CA's terms of service.
+    pub terms_of_service_agreed: bool = false
+    /// If `true`, only look up an existing account for this key without creating one.
+    pub only_return_existing: bool = false
+}
+
+/// Serializes an ACME `newAccount` payload JSON (RFC 8555 §7.3).
+pub fn encode_new_account_payload(options: AccountOptions) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    let wrote: bool = false
+    if options.only_return_existing {
+        out.push_str(r#""onlyReturnExisting":true"#)
+        wrote = true
+    } else {
+        if !options.contacts.is_empty() {
+            out.push_str(r#""contact":"#)
+            out.push_str(std.json.encode<Vec<str>>(options.contacts))
+            wrote = true
+        }
+        if options.terms_of_service_agreed {
+            if wrote { out.push_byte(',') }
+            out.push_str(r#""termsOfServiceAgreed":true"#)
+        }
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+/// Serializes an ACME `newOrder` payload JSON (RFC 8555 §7.4).
+pub fn encode_new_order_payload(identifiers: Vec<Identifier>) -> str fails { Error } {
+    if identifiers.is_empty() {
+        fail Error.InvalidProtocol { reason: "newOrder requires at least one identifier" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    out.push_str(r#"{"identifiers":["#)
+    for i in 0..identifiers.len() {
+        if i > 0 { out.push_byte(',') }
+        let kind_str: str = match identifiers[i].kind {
+            .Dns => "dns"
+            .Ip => "ip"
+        }
+        out.push_str(r#"{"type":""#)
+        out.push_str(kind_str)
+        out.push_str(r#"","value":"#)
+        out.push_str(std.json.encode<str>(identifiers[i].value))
+        out.push_byte('}')
+    }
+    out.push_str(r#"]}"#)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Serializes an ACME `finalize` payload JSON (`{"csr":"<base64url(csr_der)>"}`, RFC 8555 §7.4).
+pub fn encode_finalize_payload(csr_der: [u8]) -> str fails { Error } {
+    if csr_der.len() == 0 {
+        fail Error.InvalidCsr { reason: "CSR DER must be non-empty" }
+    }
+    let b64: str = base64url_encode(csr_der)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b64.len() + 12)
+    out.push_str(r#"{"csr":""#)
+    out.push_str(b64)
+    out.push_str(r#""}"#)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Serializes an ACME `revokeCert` payload JSON (RFC 8555 §7.6).
+pub fn encode_revoke_cert_payload(cert_der: [u8], reason: Option<RevocationReason> = .None) -> str fails { Error } {
+    if cert_der.len() == 0 {
+        fail Error.InvalidCertificate { reason: "certificate DER must be non-empty" }
+    }
+    let b64: str = base64url_encode(cert_der)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b64.len() + 48)
+    out.push_str(r#"{"certificate":""#)
+    out.push_str(b64)
+    out.push_byte('"')
+    if reason is .Some(r) {
+        out.push_str(r#","reason":"#)
+        out.push_u64(r.code().to_u64())
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Parses an HTTP `Retry-After` header value (either non-negative integer seconds or IMF-fixdate
+/// such as `Wed, 21 Oct 2015 07:28:00 GMT`).
+pub fn parse_retry_after(header_value: str) -> RetryAfter fails { Error } {
+    let trimmed: str = header_value.trim()
+    if trimmed.is_empty() {
+        fail Error.InvalidProtocol { reason: "empty Retry-After header" }
+    }
+    let all_digits: bool = true
+    let raw: [u8] = trimmed
+    for i in 0..raw.len() {
+        if raw[i] < '0' || raw[i] > '9' {
+            all_digits = false
+            break
+        }
+    }
+    if all_digits {
+        let secs: u64 = try { std.num.parse_u64(trimmed)? } catch {
+            _ => fail Error.InvalidProtocol { reason: "invalid Retry-After delay-seconds" }
+        }
+        return RetryAfter.DelaySeconds(secs)
+    }
+    let ts: i64 = parse_imf_fixdate_unix(raw)?
+    RetryAfter.HttpDateUnix(ts)
+}
+
+/// Extracts the URL for a given `rel` parameter (e.g. `"up"`, `"next"`, `"index"`) from an HTTP
+/// `Link` header value (RFC 8288), returning `.None` if not present.
+pub fn parse_link_rel(header_value: str, want_rel: str) -> Option<str> {
+    let raw: [u8] = header_value
+    let n: u64 = raw.len()
+    let at: u64 = 0
+    while at < n {
+        // Find '<'
+        while at < n && raw[at] != '<' { at += 1 }
+        if at >= n { break }
+        let url_start: u64 = at + 1
+        let url_end: u64 = url_start
+        while url_end < n && raw[url_end] != '>' { url_end += 1 }
+        if url_end >= n { break }
+        let url: view str = header_value[url_start..url_end]
+        at = url_end + 1
+        // Scan parameters until next ',' outside quotes
+        let in_quotes: bool = false
+        let params_start: u64 = at
+        while at < n {
+            let b: u8 = raw[at]
+            if b == '"' { in_quotes = !in_quotes }
+            if b == ',' && !in_quotes { break }
+            at += 1
+        }
+        let params: view str = header_value[params_start..at]
+        if link_params_match_rel(params, want_rel) {
+            return .Some(url.to_owned())
+        }
+        if at < n && raw[at] == ',' { at += 1 }
+    }
+    .None
+}
+
+priv fn link_params_match_rel(params: view str, want_rel: str) -> bool {
+    let needle_quoted: str = "rel=\"$want_rel\""
+    let needle_bare: str = "rel=$want_rel"
+    params.contains(needle_quoted) || params.contains(needle_bare)
+}
+
+priv fn parse_imf_fixdate_unix(raw: [u8]) -> i64 fails { Error } {
+    // Format: "Wed, 21 Oct 2015 07:28:00 GMT" (29 bytes)
+    if raw.len() != 29 || raw[3] != ',' || raw[4] != ' ' || raw[7] != ' ' || raw[11] != ' '
+        || raw[16] != ' ' || raw[19] != ':' || raw[22] != ':' || raw[25] != ' '
+        || raw[26] != 'G' || raw[27] != 'M' || raw[28] != 'T'
+    {
+        fail Error.InvalidProtocol { reason: "unsupported Retry-After HTTP-date format" }
+    }
+    let day: u8 = parse_two_digits(raw, 5)?.to_u8()
+    let month: u8 = parse_month_abbr(raw[8..11])?
+    let y_hi: i32 = parse_two_digits(raw, 12)?.to_i32()
+    let y_lo: i32 = parse_two_digits(raw, 14)?.to_i32()
+    let year: i32 = y_hi * 100 + y_lo
+    let hour: i64 = parse_two_digits(raw, 17)?.to_i64()
+    let minute: i64 = parse_two_digits(raw, 20)?.to_i64()
+    let second: i64 = parse_two_digits(raw, 23)?.to_i64()
+    if day < 1u8 || day > 31u8 || hour > 23 || minute > 59 || second > 59 {
+        fail Error.InvalidProtocol { reason: "out-of-range Retry-After HTTP-date fields" }
+    }
+    let date: std.time.Date = try {
+        std.time.date(year, std.time.Month(month), std.time.Day(day))?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidProtocol { reason: "invalid calendar date in Retry-After" }
+    }
+    std.time.days_from_civil(date) * 86_400 + hour * 3_600 + minute * 60 + second
+}
+
+priv fn parse_month_abbr(m: [u8]) -> u8 fails { Error } {
+    if m.len() != 3 { fail Error.InvalidProtocol { reason: "invalid month abbreviation" } }
+    if std.bytes.eq(m, b"Jan") { return 1u8 }
+    if std.bytes.eq(m, b"Feb") { return 2u8 }
+    if std.bytes.eq(m, b"Mar") { return 3u8 }
+    if std.bytes.eq(m, b"Apr") { return 4u8 }
+    if std.bytes.eq(m, b"May") { return 5u8 }
+    if std.bytes.eq(m, b"Jun") { return 6u8 }
+    if std.bytes.eq(m, b"Jul") { return 7u8 }
+    if std.bytes.eq(m, b"Aug") { return 8u8 }
+    if std.bytes.eq(m, b"Sep") { return 9u8 }
+    if std.bytes.eq(m, b"Oct") { return 10u8 }
+    if std.bytes.eq(m, b"Nov") { return 11u8 }
+    if std.bytes.eq(m, b"Dec") { return 12u8 }
+    fail Error.InvalidProtocol { reason: "unknown month abbreviation in HTTP-date" }
+}
+
+priv fn parse_order_status(s: str) -> OrderStatus fails { Error } {
+    if s == "pending" { return .Pending }
+    if s == "ready" { return .Ready }
+    if s == "processing" { return .Processing }
+    if s == "valid" { return .Valid }
+    if s == "invalid" { return .Invalid }
+    fail Error.InvalidProtocol { reason: "unknown order status: $s" }
+}
+
+priv fn parse_authz_status(s: str) -> AuthorizationStatus fails { Error } {
+    if s == "pending" { return .Pending }
+    if s == "valid" { return .Valid }
+    if s == "invalid" { return .Invalid }
+    if s == "deactivated" { return .Deactivated }
+    if s == "expired" { return .Expired }
+    if s == "revoked" { return .Revoked }
+    fail Error.InvalidProtocol { reason: "unknown authorization status: $s" }
+}
+
+priv fn parse_challenge_status(s: str) -> ChallengeStatus fails { Error } {
+    if s == "pending" { return .Pending }
+    if s == "processing" { return .Processing }
+    if s == "valid" { return .Valid }
+    if s == "invalid" { return .Invalid }
+    fail Error.InvalidProtocol { reason: "unknown challenge status: $s" }
+}
+
+priv fn parse_challenge_kind(s: str) -> ChallengeKind {
+    if s == "http-01" { return .Http01 }
+    if s == "dns-01" { return .Dns01 }
+    if s == "tls-alpn-01" { return .TlsAlpn01 }
+    .Other(s.clone())
+}
+
+priv fn parse_identifier_cursor(c: std.json.Cursor) -> Identifier fails { Error } {
+    let t: str = req_str(c, "type", "identifier")?
+    let v: str = req_str(c, "value", "identifier")?
+    let kind: IdentifierKind = if t == "dns" {
+        .Dns
+    } else if t == "ip" {
+        .Ip
+    } else {
+        fail Error.InvalidProtocol { reason: "unsupported identifier type: $t" }
+    }
+    Identifier { kind, value: v }
+}
+
+priv fn parse_identifiers_field(c: std.json.Cursor, ctx: str) -> Vec<Identifier> fails { Error } {
+    let arr: std.json.Cursor = try { c.field("identifiers")? } catch {
+        std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "missing 'identifiers' in $ctx" }
+    }
+    let out: Vec<Identifier> = []
+    let cur: std.json.Cursor = arr
+    loop {
+        let elem: Option<std.json.Cursor> = try { cur.next_elem()? } catch {
+            std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "malformed identifier array in $ctx" }
+        }
+        let .Some(ec) = elem else { break }
+        out.push(parse_identifier_cursor(ec)?)
+    }
+    out
+}
+
+priv fn parse_challenge_cursor(c: std.json.Cursor) -> Challenge fails { Error } {
+    let t: str = req_str(c, "type", "challenge")?
+    let url: str = req_str(c, "url", "challenge")?
+    let token: str = opt_str_field(c, "token", "challenge")? ?? ""
+    let status_str: str = req_str(c, "status", "challenge")?
+    let status: ChallengeStatus = parse_challenge_status(status_str)?
+    let validated: Option<str> = opt_str_field(c, "validated", "challenge")?
+    let error: Option<Problem> = match opt_obj_field(c, "error", "challenge")? {
+        .Some(ec) => .Some(parse_problem_cursor(ec)?)
+        .None => .None
+    }
+    Challenge { kind: parse_challenge_kind(t), url, token, status, validated, error }
+}
+
+priv fn parse_problem_cursor(c: std.json.Cursor) -> Problem fails { Error } {
+    let urn: str = req_str(c, "type", "problem")?
+    let detail: str = opt_str_field(c, "detail", "problem")? ?? ""
+    let status: Option<u16> = match (try { c.opt_u64("status")? } catch {
+        std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "invalid 'status' in problem" }
+    }) {
+        .Some(v) => if v <= 999 { .Some(v.to_u16()) } else { fail Error.InvalidProtocol { reason: "problem status out of range" } }
+        .None => .None
+    }
+    let subproblems: Vec<Subproblem> = []
+    let sp_opt: Option<std.json.Cursor> = try { c.opt_field("subproblems")? } catch {
+        std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "invalid 'subproblems' in problem" }
+    }
+    if sp_opt is .Some(arr) {
+        let cur: std.json.Cursor = arr
+        loop {
+            let elem: Option<std.json.Cursor> = try { cur.next_elem()? } catch {
+                std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "malformed subproblem element" }
+            }
+            let .Some(sc) = elem else { break }
+            let st: str = req_str(sc, "type", "subproblem")?
+            let sd: str = opt_str_field(sc, "detail", "subproblem")? ?? ""
+            let sid: Option<Identifier> = match opt_obj_field(sc, "identifier", "subproblem")? {
+                .Some(ic) => .Some(parse_identifier_cursor(ic)?)
+                .None => .None
+            }
+            subproblems.push(Subproblem {
+                r#type: st.clone(),
+                kind: classify_problem_type(st),
+                detail: sd,
+                identifier: sid,
+            })
+        }
+    }
+    Problem {
+        r#type: urn.clone(),
+        kind: classify_problem_type(urn),
+        detail,
+        status,
+        subproblems,
+    }
+}
+
+priv fn req_str(c: std.json.Cursor, key: str, ctx: str) -> str fails { Error } {
+    try {
+        c.field(key)?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "missing or invalid '$key' in $ctx" }
+    }
+}
+
+priv fn opt_str_field(c: std.json.Cursor, key: str, ctx: str) -> Option<str> fails { Error } {
+    try {
+        c.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "invalid '$key' in $ctx" }
+    }
+}
+
+priv fn opt_obj_field(c: std.json.Cursor, key: str, ctx: str) -> Option<std.json.Cursor> fails { Error } {
+    try {
+        c.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "invalid '$key' in $ctx" }
+    }
+}
+
+priv fn opt_str_array(c: std.json.Cursor, key: str, ctx: str) -> Vec<str> fails { Error } {
+    let field_opt: Option<std.json.Cursor> = try { c.opt_field(key)? } catch {
+        std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "invalid '$key' in $ctx" }
+    }
+    let out: Vec<str> = []
+    if field_opt is .Some(arr) {
+        let cur: std.json.Cursor = arr
+        loop {
+            let elem: Option<std.json.Cursor> = try { cur.next_elem()? } catch {
+                std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "malformed string array '$key' in $ctx" }
+            }
+            let .Some(ec) = elem else { break }
+            let s: str = try { ec.as_str()? } catch {
+                std.json.Bad { .. } => fail Error.InvalidProtocol { reason: "non-string element in '$key' of $ctx" }
+            }
+            out.push(s)
+        }
+    }
+    out
+}

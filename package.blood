@@ -1,0 +1,22 @@
+/// `acme`: pure-Blood ACME v2 (RFC 8555 / Let's Encrypt) automatic TLS certificate client,
+/// account key storage, and HTTP-01 challenge responders.
+///
+/// Direct capabilities used by `acme`: `.Clock` (Retry-After polling, renewal checks),
+/// `.Fs` (PEM key/cert storage, HTTP-01 webroot writer), `.Net` (HTTPS client), `.Random`
+/// (P-256 key generation). `.Process` and `.Scheduler` are passed through exclusively for
+/// Blood's first-party `http` package manifest ceiling; `acme` itself does not request them.
+Package {
+    name: "acme"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "acme.core", source: .Path { path: "pkg/core" }, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

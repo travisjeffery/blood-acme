@@ -1,0 +1,13 @@
+/// `acme.core`: pure-Blood ACME v2 (RFC 8555) cryptography, JWS/JWK (RFC 7515 / RFC 7638),
+/// ASN.1 DER, PKCS#10 CSR, PEM, X.509 expiry/renewal, HTTP-01/DNS-01 key authorization,
+/// and RFC 8555 protocol types & parsers. Zero capabilities (`caps: []`), zero FFI, zero `unsafe`.
+Package {
+    name: "acme.core"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

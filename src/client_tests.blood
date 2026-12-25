@@ -1,0 +1,596 @@
+namespace acme
+
+/// In-memory stateful Fake ACME v2 server implementing `http.Client` for offline end-to-end tests.
+///
+/// Validates real ES256 JWS signatures, enforces single-use anti-replay nonces (with configurable
+/// `badNonce` injection), enforces POST-as-GET empty payloads, verifies submitted PKCS#10 CSR DER
+/// signatures, simulates `pending -> processing -> valid` polling with `Retry-After`, issues a
+/// real X.509 PEM certificate chain via `pkg/tls`, and handles `revokeCert`.
+priv struct FakeAcmeState {
+    cap: http.BodyMintCap
+    next_nonce_id: u64
+    valid_nonces: Vec<str>
+    inject_bad_nonce_remaining: u64
+    force_authz_invalid: bool
+    stuck_order_processing: bool
+    omit_revoke_cert: bool
+    account_pub: Option<[u8; 65]>
+    account_url: str
+    order_status: acme.core.OrderStatus
+    authz_status: acme.core.AuthorizationStatus
+    chall_status: acme.core.ChallengeStatus
+    authz_polls: u64
+    order_polls: u64
+    issued_cert_pem: str
+    revoked_count: u64
+    jws_verified_count: u64
+    slot_bodies: Vec<Vec<u8>>
+    slot_live: Vec<bool>
+}
+
+priv fn fake_acme_state_new() -> FakeAcmeState {
+    FakeAcmeState {
+        cap: http.next_client_issuer(),
+        next_nonce_id: 1,
+        valid_nonces: [],
+        inject_bad_nonce_remaining: 0,
+        force_authz_invalid: false,
+        stuck_order_processing: false,
+        omit_revoke_cert: false,
+        account_pub: .None,
+        account_url: "https://acme.fake.test/acme/acct/7",
+        order_status: .Pending,
+        authz_status: .Pending,
+        chall_status: .Pending,
+        authz_polls: 0,
+        order_polls: 0,
+        issued_cert_pem: "",
+        revoked_count: 0,
+        jws_verified_count: 0,
+        slot_bodies: [],
+        slot_live: [],
+    }
+}
+
+priv fn fake_mint_nonce(mut st: FakeAcmeState) -> str {
+    let n: str = "fake-nonce-${st.next_nonce_id}"
+    st.next_nonce_id += 1
+    st.valid_nonces.push(n.clone())
+    n
+}
+
+priv fn fake_consume_nonce(mut st: FakeAcmeState, nonce: str) -> bool {
+    for i in 0..st.valid_nonces.len() {
+        if st.valid_nonces[i] == nonce {
+            let _ = try st.valid_nonces.remove(i)
+            return true
+        }
+    }
+    false
+}
+
+priv fn fake_issue_real_cert_pem(domain: str) -> str {
+    let ca_key: [u8; 32] = [0x41u8; 32]
+    let leaf_key: [u8; 32] = [0x42u8; 32]
+    let nb_s: i64 = 1_767_225_600
+    let na_s: i64 = 1_775_001_600
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: nb_s * 1_000_000_000 },
+        not_after: std.time.Timestamp { ns: na_s * 1_000_000_000 },
+    }
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Fake ACME CA",
+        key: ca_key,
+        serial: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8],
+        validity,
+    }) ?? []
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(
+        domain,
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8],
+    ) ?? []
+    let out: str = acme.core.pem_encode("CERTIFICATE", leaf_der.view_of())
+    out.push(acme.core.pem_encode("CERTIFICATE", ca_der.view_of()))
+    out
+}
+
+priv fn fake_make_headers(nonce: str, content_type: str, location: Option<str> = .None, retry_after: Option<str> = .None) -> http.ClientHeaders {
+    let h: http.ClientHeaders = http.ClientHeaders.new()
+    if !nonce.is_empty() { h.set("Replay-Nonce", nonce) ?? () }
+    if !content_type.is_empty() { h.set("Content-Type", content_type) ?? () }
+    if location is .Some(loc) { h.set("Location", loc) ?? () }
+    if retry_after is .Some(ra) { h.set("Retry-After", ra) ?? () }
+    h
+}
+
+priv fn fake_req_body_str(req: http.ClientRequest) -> str {
+    match req.body {
+        http.ClientBody.Bytes { data } => std.bytes.to_str(data.view_of()) ?? ""
+        http.ClientBody.Text { data } => data.clone()
+        http.ClientBody.Json { data } => data.clone()
+        http.ClientBody.Empty => ""
+    }
+}
+
+priv fn fake_problem_reply(mut st: FakeAcmeState, status: u16, urn: str, detail: str) -> (u16, http.ClientHeaders, Vec<u8>) {
+    let fresh: str = fake_mint_nonce(mut st)
+    let body: str = r#"{"type":""#
+    body.push(urn)
+    body.push(r#"","detail":"#)
+    body.push(std.json.encode<str>(detail))
+    body.push(r#","status":"#)
+    std.text.push_u64(mut body, status.to_u64())
+    body.push("}")
+    (status, fake_make_headers(fresh, "application/problem+json"), std.bytes.of_str(body))
+}
+
+priv fn fake_handle_request(mut st: FakeAcmeState, req: http.ClientRequest) -> (u16, http.ClientHeaders, Vec<u8>) {
+    // GET /directory
+    if req.method is http.Method.Get && req.url == "https://acme.fake.test/directory" {
+        let revoke_part: str = if st.omit_revoke_cert {
+            ""
+        } else {
+            r#","revokeCert":"https://acme.fake.test/acme/revoke-cert""#
+        }
+        let body: str = r#"{"newNonce":"https://acme.fake.test/acme/new-nonce","newAccount":"https://acme.fake.test/acme/new-acct","newOrder":"https://acme.fake.test/acme/new-order""#
+        body.push(revoke_part)
+        body.push(r#","meta":{"termsOfService":"https://acme.fake.test/terms"}}"#)
+        return (200u16, fake_make_headers("", "application/json"), std.bytes.of_str(body))
+    }
+
+    // HEAD /acme/new-nonce
+    if req.method is http.Method.Head && req.url == "https://acme.fake.test/acme/new-nonce" {
+        let nonce: str = fake_mint_nonce(mut st)
+        return (200u16, fake_make_headers(nonce, ""), [])
+    }
+
+    // All remaining ACME endpoints are POST with application/jose+json
+    if !(req.method is http.Method.Post) {
+        return fake_problem_reply(mut st, 405u16, "urn:ietf:params:acme:error:malformed", "expected POST")
+    }
+    let ct: str = req.headers.get("Content-Type") ?? ""
+    if ct != "application/jose+json" {
+        return fake_problem_reply(mut st, 415u16, "urn:ietf:params:acme:error:malformed", "expected application/jose+json")
+    }
+
+    let jws_res: Result<acme.core.FlattenedJws, acme.core.Error> = try {
+        .Ok(acme.core.FlattenedJws.from_json(fake_req_body_str(req))?)
+    } catch {
+        e => .Err(e)
+    }
+    let .Ok(jws) = jws_res else {
+        return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:malformed", "invalid JWS JSON")
+    }
+    let hdr_res: Result<acme.core.ProtectedHeader, acme.core.Error> = try {
+        .Ok(acme.core.parse_protected_header(jws.protected)?)
+    } catch {
+        e => .Err(e)
+    }
+    let .Ok(hdr) = hdr_res else {
+        return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:malformed", "invalid protected header")
+    }
+    if hdr.url != req.url {
+        return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:unauthorized", "JWS url mismatch")
+    }
+
+    // Enforce anti-replay nonce (plus optional fault injection)
+    let nonce_ok: bool = fake_consume_nonce(mut st, hdr.nonce)
+    if st.inject_bad_nonce_remaining > 0 {
+        st.inject_bad_nonce_remaining -= 1
+        return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:badNonce", "injected badNonce")
+    }
+    if !nonce_ok {
+        return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:badNonce", "unknown or replayed nonce")
+    }
+
+    // Determine verification key: JWK for newAccount, registered account key for kid
+    let pub_pt: [u8; 65] = if req.url == "https://acme.fake.test/acme/new-acct" {
+        let .Some(jwk) = hdr.jwk else {
+            return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:malformed", "newAccount requires jwk")
+        }
+        let pt_res: Result<[u8; 65], acme.core.Error> = try { .Ok(jwk.to_p256_uncompressed()?) } catch { e => .Err(e) }
+        let .Ok(pt) = pt_res else {
+            return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:badPublicKey", "invalid JWK")
+        }
+        pt
+    } else {
+        let .Some(kid) = hdr.kid else {
+            return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:malformed", "request requires kid")
+        }
+        if kid != st.account_url {
+            return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:accountDoesNotExist", "unknown kid")
+        }
+        let .Some(pt) = st.account_pub else {
+            return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:accountDoesNotExist", "no account registered")
+        }
+        pt
+    }
+
+    // Verify ES256 JWS signature
+    let ver_res: Result<(acme.core.ProtectedHeader, Vec<u8>), acme.core.Error> = try {
+        .Ok(acme.core.verify_jws_es256(jws, pub_pt)?)
+    } catch {
+        e => .Err(e)
+    }
+    let .Ok((_, payload)) = ver_res else {
+        return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:unauthorized", "JWS signature verification failed")
+    }
+    st.jws_verified_count += 1
+    let fresh_nonce: str = fake_mint_nonce(mut st)
+
+    if req.url == "https://acme.fake.test/acme/new-acct" {
+        st.account_pub = .Some(pub_pt)
+        let body: str = r#"{"status":"valid","contact":["mailto:ops@example.test"],"termsOfServiceAgreed":true,"orders":"https://acme.fake.test/acme/acct/7/orders"}"#
+        return (201u16, fake_make_headers(fresh_nonce, "application/json", .Some(st.account_url.clone())), std.bytes.of_str(body))
+    }
+
+    if req.url == "https://acme.fake.test/acme/new-order" {
+        let pstr: str = std.bytes.to_str(payload.view_of()) ?? ""
+        if pstr.contains("forbidden.invalid") {
+            return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:rejectedIdentifier", "CA refuses forbidden.invalid")
+        }
+        st.order_status = .Pending
+        st.authz_status = .Pending
+        st.chall_status = .Pending
+        let body: str = r#"{"status":"pending","identifiers":[{"type":"dns","value":"app.example.test"}],"authorizations":["https://acme.fake.test/acme/authz/1"],"finalize":"https://acme.fake.test/acme/order/1/finalize"}"#
+        return (201u16, fake_make_headers(fresh_nonce, "application/json", .Some("https://acme.fake.test/acme/order/1")), std.bytes.of_str(body))
+    }
+
+    if req.url == "https://acme.fake.test/acme/authz/1" {
+        // Must be POST-as-GET (empty payload)
+        if !payload.is_empty() {
+            return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:malformed", "expected POST-as-GET empty payload")
+        }
+        if st.chall_status is .Processing {
+            st.authz_polls += 1
+            if st.authz_polls >= 2 {
+                if st.force_authz_invalid {
+                    st.authz_status = .Invalid
+                    st.chall_status = .Invalid
+                    st.order_status = .Invalid
+                } else {
+                    st.authz_status = .Valid
+                    st.chall_status = .Valid
+                    st.order_status = .Ready
+                }
+            }
+        }
+        let a_str: str = match st.authz_status {
+            .Pending => "pending"
+            .Valid => "valid"
+            .Invalid => "invalid"
+            _ => "invalid"
+        }
+        let c_str: str = match st.chall_status {
+            .Pending => "pending"
+            .Processing => "processing"
+            .Valid => "valid"
+            .Invalid => "invalid"
+        }
+        let body: str = r#"{"status":""#
+        body.push(a_str)
+        body.push(r#"","identifier":{"type":"dns","value":"app.example.test"},"challenges":[{"type":"http-01","url":"https://acme.fake.test/acme/chall/1","status":""#)
+        body.push(c_str)
+        body.push(r#"","token":"evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"},{"type":"dns-01","url":"https://acme.fake.test/acme/chall/2","status":"pending","token":"dnsTokenExample_12345"}]}"#)
+        let ra: Option<str> = if st.authz_status is .Pending { .Some("1") } else { .None }
+        return (200u16, fake_make_headers(fresh_nonce, "application/json", .None, ra), std.bytes.of_str(body))
+    }
+
+    if req.url == "https://acme.fake.test/acme/chall/1" {
+        st.chall_status = .Processing
+        let body: str = r#"{"type":"http-01","url":"https://acme.fake.test/acme/chall/1","status":"processing","token":"evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"}"#
+        return (200u16, fake_make_headers(fresh_nonce, "application/json"), std.bytes.of_str(body))
+    }
+
+    if req.url == "https://acme.fake.test/acme/order/1/finalize" {
+        if !(st.order_status is .Ready) {
+            return fake_problem_reply(mut st, 403u16, "urn:ietf:params:acme:error:orderNotReady", "order is not ready")
+        }
+        let c: std.json.Cursor = std.json.Cursor.new(payload.view_of())
+        let csr_b64_res: Result<str, std.json.Bad> = try { .Ok(c.field("csr")?.as_str()?) } catch { e => .Err(e) }
+        let .Ok(csr_b64) = csr_b64_res else {
+            return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:badCSR", "missing csr field")
+        }
+        let csr_der_res: Result<Vec<u8>, acme.core.Error> = try {
+            .Ok(acme.core.base64url_decode(csr_b64)?)
+        } catch {
+            e => .Err(e)
+        }
+        let .Ok(csr_der) = csr_der_res else {
+            return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:badCSR", "invalid CSR base64url")
+        }
+        let parsed_res: Result<acme.core.ParsedCsr, acme.core.Error> = try {
+            .Ok(acme.core.verify_csr_p256_der(csr_der.view_of())?)
+        } catch {
+            e => .Err(e)
+        }
+        let .Ok(_) = parsed_res else {
+            return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:badCSR", "CSR verification failed")
+        }
+        st.order_status = .Processing
+        st.issued_cert_pem = fake_issue_real_cert_pem("app.example.test")
+        let body: str = r#"{"status":"processing","identifiers":[{"type":"dns","value":"app.example.test"}],"authorizations":["https://acme.fake.test/acme/authz/1"],"finalize":"https://acme.fake.test/acme/order/1/finalize"}"#
+        return (200u16, fake_make_headers(fresh_nonce, "application/json", .Some("https://acme.fake.test/acme/order/1")), std.bytes.of_str(body))
+    }
+
+    if req.url == "https://acme.fake.test/acme/order/1" {
+        if !payload.is_empty() {
+            return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:malformed", "expected POST-as-GET")
+        }
+        if st.order_status is .Processing && !st.stuck_order_processing {
+            st.order_polls += 1
+            if st.order_polls >= 2 {
+                st.order_status = .Valid
+            }
+        }
+        let (s_str, cert_field, ra): (str, str, Option<str>) = match st.order_status {
+            .Pending => ("pending", "", .Some("1"))
+            .Ready => ("ready", "", .None)
+            .Processing => ("processing", "", .Some("1"))
+            .Valid => ("valid", r#","certificate":"https://acme.fake.test/acme/cert/1""#, .None)
+            .Invalid => ("invalid", "", .None)
+        }
+        let body: str = r#"{"status":""#
+        body.push(s_str)
+        body.push(r#"","identifiers":[{"type":"dns","value":"app.example.test"}],"authorizations":["https://acme.fake.test/acme/authz/1"],"finalize":"https://acme.fake.test/acme/order/1/finalize""#)
+        body.push(cert_field)
+        body.push("}")
+        return (200u16, fake_make_headers(fresh_nonce, "application/json", .None, ra), std.bytes.of_str(body))
+    }
+
+    if req.url == "https://acme.fake.test/acme/cert/1" {
+        if !payload.is_empty() {
+            return fake_problem_reply(mut st, 400u16, "urn:ietf:params:acme:error:malformed", "expected POST-as-GET")
+        }
+        return (200u16, fake_make_headers(fresh_nonce, "application/pem-certificate-chain"), std.bytes.of_str(st.issued_cert_pem))
+    }
+
+    if req.url == "https://acme.fake.test/acme/revoke-cert" {
+        st.revoked_count += 1
+        return (200u16, fake_make_headers(fresh_nonce, "application/json"), [])
+    }
+
+    fake_problem_reply(mut st, 404u16, "urn:ietf:params:acme:error:malformed", "unknown endpoint")
+}
+
+priv layer FakeAcmeServer(move state: std.sync.Shared<std.sync.Mutex<FakeAcmeState>>): http.Client {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (status, headers, slot, cap): (u16, http.ClientHeaders, u32, http.BodyMintCap) = std.sync.Shared.with_mutex(state) { mut st =>
+            let (code, hdrs, body) = fake_handle_request(mut st, req)
+            let idx: u32 = st.slot_bodies.len().to_u32()
+            st.slot_bodies.push(move body)
+            st.slot_live.push(true)
+            (code, move hdrs, idx, st.cap)
+        }
+        let handle: http.BodyHandle = http.BodyHandle.mint(cap, slot, 1u32)
+        http.OpenedResponse.new(status, move headers, move handle)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let _ = max_bytes
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let .Some((slot, _)) = http.BodyHandle.parts(st.cap, handle) else {
+                return http.ClientBodyChunk { data: [], done: true }
+            }
+            let idx: u64 = slot.to_u64()
+            if idx >= st.slot_bodies.len() || !st.slot_live[idx] {
+                return http.ClientBodyChunk { data: [], done: true }
+            }
+            let data: Vec<u8> = std.mem.replace(mut st.slot_bodies[idx], [])
+            http.ClientBodyChunk { data, done: true }
+        }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let cap: http.BodyMintCap = std.sync.Shared.with_mutex(state) { st => st.cap }
+        if http.BodyHandle.unpack(cap, move handle) is .Some((slot, _)) {
+            std.sync.Shared.with_mutex(state) { mut st =>
+                let idx: u64 = slot.to_u64()
+                if idx < st.slot_live.len() {
+                    st.slot_live[idx] = false
+                }
+            }
+        }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            let (status, headers, body): (u16, http.ClientHeaders, Vec<u8>) = std.sync.Shared.with_mutex(state) { mut st =>
+                fake_handle_request(mut st, req)
+            }
+            out.push(.Ok(http.ClientResponse {
+                method: req.method,
+                url: req.url.clone(),
+                status,
+                headers,
+                body,
+            }))
+        }
+        out
+    }
+}
+
+test "end-to-end ACME v2 lifecycle with real JWS verification, Retry-After polling, CSR, PEM download, renewal, and revocation" {
+    let st: FakeAcmeState = fake_acme_state_new()
+    let shared: std.sync.Shared<std.sync.Mutex<FakeAcmeState>> = std.sync.Shared.new_mutex<FakeAcmeState>(move st)
+    defer std.sync.Shared.release_mutex(move shared)
+    let srv_state: std.sync.Shared<std.sync.Mutex<FakeAcmeState>> = shared.share()
+
+    provide { FakeAcmeServer(move srv_state), std.sys.Clock.Test } {
+        let acct_key: acme.core.P256Key = acme.core.P256Key.from_array([0x51u8; 32])?
+        let domain_key: acme.core.P256Key = acme.core.P256Key.from_array([0x52u8; 32])?
+        let cfg: ClientConfig = ClientConfig.default()
+            .with_directory_url("https://acme.fake.test/directory")
+            .with_polling(10, 1, 5)
+        let client: Client = Client.new(move cfg, acct_key)
+
+        // 1. Directory & explicit nonce fetch
+        let dir: acme.core.Directory = client.fetch_directory()?
+        assert dir.new_order == "https://acme.fake.test/acme/new-order"
+        let n0: str = client.fetch_nonce()?
+        assert n0 == "fake-nonce-1"
+
+        // 2. Register account (JWK protected header)
+        let acct: acme.core.Account = client.register_account(acme.core.AccountOptions {
+            contacts: ["mailto:ops@example.test"],
+            terms_of_service_agreed: true,
+        })?
+        assert acct.status == .Valid
+        assert acct.url == "https://acme.fake.test/acme/acct/7"
+        assert client.account_url() == .Some("https://acme.fake.test/acme/acct/7")
+
+        // 3. Create order (kid protected header)
+        let order: acme.core.Order = client.new_order([acme.core.Identifier.dns("app.example.test")])?
+        assert order.status == .Pending
+        assert order.url == "https://acme.fake.test/acme/order/1"
+        assert order.authorizations.len() == 1
+
+        // 4. Fetch authorization (POST-as-GET) and compute HTTP-01 + DNS-01 responses
+        let authz: acme.core.Authorization = client.get_authorization(order.authorizations[0])?
+        let .Some(http_chall) = authz.http01_challenge() else { assert false; return }
+        let ka: str = client.key_authorization(http_chall.token)?
+        assert ka.starts_with("${http_chall.token}.")
+        let dns_val: str = client.dns01_value(http_chall.token)?
+        assert !dns_val.is_empty()
+
+        // 5. Trigger challenge validation and poll authorization with Retry-After
+        let triggered: acme.core.Challenge = client.respond_challenge(http_chall.url)?
+        assert triggered.status == .Processing
+        let valid_authz: acme.core.Authorization = client.poll_authorization(order.authorizations[0])?
+        assert valid_authz.status == .Valid
+
+        // Verify Clock.Test actually advanced due to Retry-After: 1
+        assert std.sys.Clock.now() >= 1_000_000_000
+
+        // 6. Poll order until ready, build PKCS#10 CSR, finalize, and poll until valid
+        let ready_order: acme.core.Order = client.poll_order(order.url, false)?
+        assert ready_order.status == .Ready
+
+        let csr_der: Vec<u8> = acme.core.build_csr_p256(
+            acme.core.CsrRequest.for_dns_names(["app.example.test"], true),
+            domain_key,
+        )?
+        let fin_order: acme.core.Order = client.finalize_order(ready_order.finalize, csr_der.view_of(), ready_order.url)?
+        assert fin_order.status == .Processing
+
+        let valid_order: acme.core.Order = client.poll_order(order.url, true)?
+        assert valid_order.status == .Valid
+        let .Some(cert_url) = valid_order.certificate else { assert false; return }
+
+        // 7. Download PEM certificate chain and check expiry & renewal
+        let cert_pem: str = client.download_certificate(cert_url)?
+        let blocks: Vec<acme.core.PemBlock> = acme.core.pem_decode_all(cert_pem)?
+        assert blocks.len() == 2
+        let info: acme.core.CertInfo = acme.core.parse_cert_pem(cert_pem)?
+        assert info.dns_names == ["app.example.test"]
+
+        // 8. Revoke leaf certificate
+        client.revoke_certificate(blocks[0].der.view_of(), .Some(.CessationOfOperation))?
+        client.wipe()
+    }
+
+    let (verified, revoked): (u64, u64) = std.sync.Shared.with_mutex(shared) { s => (s.jws_verified_count, s.revoked_count) }
+    assert verified >= 10
+    assert revoked == 1
+}
+
+test "ACME client automatically retries badNonce errors and fails NonceExhausted when retries run out" {
+    // Case 1: 2 injected badNonce errors recovered within max_bad_nonce_retries = 3
+    let st1: FakeAcmeState = fake_acme_state_new()
+    st1.inject_bad_nonce_remaining = 2
+    let sh1: std.sync.Shared<std.sync.Mutex<FakeAcmeState>> = std.sync.Shared.new_mutex<FakeAcmeState>(move st1)
+    defer std.sync.Shared.release_mutex(move sh1)
+    let srv1: std.sync.Shared<std.sync.Mutex<FakeAcmeState>> = sh1.share()
+    provide { FakeAcmeServer(move srv1) } {
+        let key: acme.core.P256Key = acme.core.P256Key.from_array([0x61u8; 32])?
+        let cfg: ClientConfig = ClientConfig.default().with_directory_url("https://acme.fake.test/directory")
+        let client: Client = Client.new(move cfg, key)
+        let acct: acme.core.Account = client.register_account(acme.core.AccountOptions { terms_of_service_agreed: true })?
+        assert acct.status == .Valid
+    }
+
+    // Case 2: 5 injected badNonce errors exceed max_bad_nonce_retries = 2 -> Error.NonceExhausted
+    let st2: FakeAcmeState = fake_acme_state_new()
+    st2.inject_bad_nonce_remaining = 5
+    let sh2: std.sync.Shared<std.sync.Mutex<FakeAcmeState>> = std.sync.Shared.new_mutex<FakeAcmeState>(move st2)
+    defer std.sync.Shared.release_mutex(move sh2)
+    let srv2: std.sync.Shared<std.sync.Mutex<FakeAcmeState>> = sh2.share()
+    provide { FakeAcmeServer(move srv2) } {
+        let key: acme.core.P256Key = acme.core.P256Key.from_array([0x62u8; 32])?
+        let cfg: ClientConfig = ClientConfig {
+            directory_url: "https://acme.fake.test/directory",
+            max_bad_nonce_retries: 2,
+        }
+        let client: Client = Client.new(move cfg, key)
+        let res: Result<acme.core.Account, Error> = try {
+            .Ok(client.register_account(acme.core.AccountOptions { terms_of_service_agreed: true })?)
+        } catch {
+            e => .Err(e)
+        }
+        assert res is .Err(Error.NonceExhausted { attempts: 3 })
+    }
+}
+
+test "ACME client surfaces structured Problem, OrderFailed, PollTimeout, InvalidState, and UnsupportedOperation errors" {
+    let st: FakeAcmeState = fake_acme_state_new()
+    st.force_authz_invalid = true
+    st.omit_revoke_cert = true
+    let shared: std.sync.Shared<std.sync.Mutex<FakeAcmeState>> = std.sync.Shared.new_mutex<FakeAcmeState>(move st)
+    defer std.sync.Shared.release_mutex(move shared)
+    let srv: std.sync.Shared<std.sync.Mutex<FakeAcmeState>> = shared.share()
+    provide { FakeAcmeServer(move srv), std.sys.Clock.Test } {
+        let key: acme.core.P256Key = acme.core.P256Key.from_array([0x71u8; 32])?
+        let cfg: ClientConfig = ClientConfig.default()
+            .with_directory_url("https://acme.fake.test/directory")
+            .with_polling(3, 1, 2)
+        let client: Client = Client.new(move cfg, key)
+
+        // Calling new_order before register_account fails InvalidState
+        assert (try client.new_order([acme.core.Identifier.dns("app.example.test")])) is .Err(Error.InvalidState { .. })
+
+        let _ = client.register_account(acme.core.AccountOptions { terms_of_service_agreed: true })?
+
+        // Rejected identifier returns structured Error.Problem
+        let bad_id: Result<acme.core.Order, Error> = try {
+            .Ok(client.new_order([acme.core.Identifier.dns("forbidden.invalid")])?)
+        } catch {
+            e => .Err(e)
+        }
+        match bad_id {
+            .Err(Error.Problem { status: 400u16, problem }) => assert problem.kind == .RejectedIdentifier
+            _ => assert false
+        }
+
+        // Failed authorization returns Error.OrderFailed
+        let order: acme.core.Order = client.new_order([acme.core.Identifier.dns("app.example.test")])?
+        let authz: acme.core.Authorization = client.get_authorization(order.authorizations[0])?
+        let .Some(ch) = authz.http01_challenge() else { assert false; return }
+        let _ = client.respond_challenge(ch.url)?
+        assert (try client.poll_authorization(order.authorizations[0])) is .Err(Error.OrderFailed { .. })
+
+        // Missing revokeCert in directory fails UnsupportedOperation
+        assert (try client.revoke_certificate(b"der")) is .Err(Error.UnsupportedOperation { .. })
+    }
+
+    // Stuck processing order fails PollTimeout
+    let st_to: FakeAcmeState = fake_acme_state_new()
+    st_to.stuck_order_processing = true
+    st_to.order_status = .Processing
+    let sh_to: std.sync.Shared<std.sync.Mutex<FakeAcmeState>> = std.sync.Shared.new_mutex<FakeAcmeState>(move st_to)
+    defer std.sync.Shared.release_mutex(move sh_to)
+    let srv_to: std.sync.Shared<std.sync.Mutex<FakeAcmeState>> = sh_to.share()
+    provide { FakeAcmeServer(move srv_to), std.sys.Clock.Test } {
+        let key: acme.core.P256Key = acme.core.P256Key.from_array([0x72u8; 32])?
+        let cfg: ClientConfig = ClientConfig.default()
+            .with_directory_url("https://acme.fake.test/directory")
+            .with_polling(2, 1, 2)
+        let client: Client = Client.new(move cfg, key)
+        let _ = client.register_account(acme.core.AccountOptions { terms_of_service_agreed: true })?
+        assert (try client.poll_order("https://acme.fake.test/acme/order/1", true)) is .Err(Error.PollTimeout { attempts: 2, .. })
+    }
+}

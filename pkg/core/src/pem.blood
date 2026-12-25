@@ -1,0 +1,111 @@
+namespace acme.core
+
+/// One decoded PEM block (`-----BEGIN <label>-----` ... `-----END <label>-----`).
+@derive(Eq)
+pub struct PemBlock {
+    /// Block label, such as `"CERTIFICATE"`, `"CERTIFICATE REQUEST"`, or `"PRIVATE KEY"`.
+    pub label: str
+    /// Decoded DER bytes.
+    pub der: Vec<u8>
+}
+
+/// Encodes `der` as a standard RFC 7468 PEM block with 64-character wrapped base64 lines.
+pub fn pem_encode(label: str, der: [u8]) -> str {
+    let b64: str = std.enc.base64_str(der, std.enc.Base64.Standard)
+    let raw: [u8] = b64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + label.len() * 2 + 64)
+    out.push_str("-----BEGIN ")
+    out.push_str(label)
+    out.push_str("-----\n")
+    let at: u64 = 0
+    while at < raw.len() {
+        let end: u64 = if at + 64 < raw.len() { at + 64 } else { raw.len() }
+        out.push_bytes(raw[at..end])
+        out.push_byte('\n')
+        at = end
+    }
+    out.push_str("-----END ")
+    out.push_str(label)
+    out.push_str("-----\n")
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Decodes all PEM blocks from `pem_text` in order. Fails if no valid block is found or any block
+/// is truncated, has a mismatched END label, or contains invalid base64.
+pub fn pem_decode_all(pem_text: str) -> Vec<PemBlock> fails { Error } {
+    let src: [u8] = pem_text
+    let blocks: Vec<PemBlock> = []
+    let at: u64 = 0
+
+    while at < src.len() {
+        let line_start: u64 = at
+        let line_end: u64 = std.bytes.next_line(src, mut at)
+        let line: view str = trim_ascii_ws_str(pem_text, line_start, line_end)
+        if !line.starts_with("-----BEGIN ") || !line.ends_with("-----") {
+            continue
+        }
+        if line.len() <= 16 {
+            fail Error.InvalidPem { reason: "empty PEM BEGIN label" }
+        }
+        let label: str = line[11..line.len() - 5].clone()
+        let end_marker: str = "-----END $label-----"
+        let b64: std.bytes.Bytes = std.bytes.Bytes.new()
+        let found_end: bool = false
+
+        while at < src.len() {
+            let bl_start: u64 = at
+            let bl_end: u64 = std.bytes.next_line(src, mut at)
+            let bl: view str = trim_ascii_ws_str(pem_text, bl_start, bl_end)
+            if bl == end_marker {
+                found_end = true
+                break
+            }
+            if bl.starts_with("-----END ") {
+                fail Error.InvalidPem { reason: "mismatched PEM END label" }
+            }
+            if bl.len() > 0 {
+                b64.push_bytes(bl)
+            }
+        }
+
+        if !found_end {
+            fail Error.InvalidPem { reason: "missing PEM END marker" }
+        }
+        let der: Vec<u8> = try {
+            std.enc.base64_decode_vec(b64.view_of(), std.enc.Base64.Standard)?
+        } catch {
+            std.Malformed { .. } => fail Error.InvalidPem { reason: "invalid base64 in PEM block" }
+        }
+        blocks.push(PemBlock { label, der })
+    }
+
+    if blocks.is_empty() {
+        fail Error.InvalidPem { reason: "no PEM block found" }
+    }
+    blocks
+}
+
+/// Decodes the first PEM block from `pem_text`. If `expected_label` is non-empty, requires the
+/// block's label to match it.
+pub fn pem_decode(pem_text: str, expected_label: str = "") -> PemBlock fails { Error } {
+    let blocks: Vec<PemBlock> = pem_decode_all(pem_text)?
+    let first: PemBlock = blocks[0].clone()
+    if expected_label.len() > 0 && first.label != expected_label {
+        fail Error.InvalidPem { reason: "unexpected PEM label: got ${first.label}, expected $expected_label" }
+    }
+    first
+}
+
+priv fn trim_ascii_ws_str(text: str, start: u64, end: u64) -> view str {
+    let raw: [u8] = text
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi && is_ascii_ws(raw[lo]) { lo += 1 }
+    while hi > lo && is_ascii_ws(raw[hi - 1]) { hi -= 1 }
+    text[lo..hi]
+}
+
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}

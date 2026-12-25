@@ -1,0 +1,98 @@
+namespace acme
+
+test "P-256 public key and RFC 6979 ECDSA signing match pkg/tls byte-for-byte" {
+    let secret: [u8; 32] = [
+        0xc9u8, 0xafu8, 0xa9u8, 0xd8u8, 0x45u8, 0xbau8, 0x75u8, 0x16u8,
+        0x6bu8, 0x5cu8, 0x21u8, 0x57u8, 0x67u8, 0xb1u8, 0xd6u8, 0x93u8,
+        0x4eu8, 0x50u8, 0xc3u8, 0xdbu8, 0x36u8, 0xe8u8, 0x9bu8, 0x12u8,
+        0x7bu8, 0x8au8, 0x62u8, 0x2bu8, 0x12u8, 0x0fu8, 0x67u8, 0x21u8,
+    ]
+    let acme_key: acme.core.P256Key = acme.core.P256Key.from_array(secret)?
+
+    let tls_pub: [u8; 65] = [0u8; 65]
+    tls.p256_public_into(secret, mut tls_pub)
+    assert std.bytes.eq(acme_key.public_uncompressed(), tls_pub)
+
+    let digest: [u8; 32] = std.crypto.sha256(b"blood-acme cross-check against pkg/tls")
+    let acme_der: Vec<u8> = acme_key.sign_digest_der(digest)
+    let tls_der: Vec<u8> = tls.ecdsa_p256_sign(secret, digest)
+    assert acme_der == tls_der
+
+    // Verify with pkg/tls verifier as well
+    tls.ecdsa_verify(tls.Curve.P256, tls_pub, digest, acme_der.view_of())?
+}
+
+test "X.509 parser and cert_needs_renewal_now match pkg/tls issued leaf certificate" {
+    let ca_key: [u8; 32] = [0x12u8; 32]
+    let leaf_key: [u8; 32] = [0x34u8; 32]
+    // 2026-01-01T00:00:00Z .. 2026-04-01T00:00:00Z (90 days)
+    let nb_s: i64 = 1_767_225_600
+    let na_s: i64 = 1_775_001_600
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: nb_s * 1_000_000_000 },
+        not_after: std.time.Timestamp { ns: na_s * 1_000_000_000 },
+    }
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Test ACME Root",
+        key: ca_key,
+        serial: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8],
+        validity,
+    })?
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(
+        "app.example.test",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8],
+    )?
+    let tls_cert: tls.Cert = tls.Cert.parse(leaf_der.view_of())?
+    let acme_info: acme.core.CertInfo = acme.core.parse_cert_der(leaf_der.view_of())?
+    assert acme_info.not_before == tls_cert.not_before
+    assert acme_info.not_after == tls_cert.not_after
+    assert acme_info.dns_names == ["app.example.test"]
+
+    let leaf_pem_bytes: Vec<u8> = tls.cert_pem(leaf_der.view_of())
+    let leaf_pem: str = std.bytes.to_str(leaf_pem_bytes.view_of())?
+
+    provide { std.sys.Clock.Test } {
+        // 45 days before expiry -> no renewal needed
+        std.sys.Clock.TestControl.advance(std.time.seconds(na_s - 45 * 86_400))
+        assert !cert_needs_renewal_now(leaf_pem)?
+
+        // Advance 30 more days (now 15 days before expiry) -> renewal needed
+        std.sys.Clock.TestControl.advance(std.time.seconds(30 * 86_400))
+        assert cert_needs_renewal_now(leaf_pem)?
+    }
+}
+
+priv layer AllZeroRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        Vec.filled<u8>(n, 0u8)
+    }
+}
+
+test "generate_p256_key, save/load PEM, and load_or_generate_key work on MemFs and reject all-zero RNG" {
+    // An all-zero RNG must be rejected as an invalid P-256 scalar
+    provide { AllZeroRandom } {
+        assert (try generate_p256_key()) is .Err(Error.Random { .. })
+    }
+
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/state")?
+        let key_path: str = "/state/account.key.pem"
+        let cert_path: str = "/state/fullchain.pem"
+
+        let created: acme.core.P256Key = load_or_generate_key(key_path)?
+        assert std.sys.Fs.exists(key_path)?
+
+        // Second call loads the exact same key from disk without regenerating
+        let reloaded: acme.core.P256Key = load_or_generate_key(key_path)?
+        assert std.bytes.eq(reloaded.public_uncompressed(), created.public_uncompressed())
+
+        // Direct save/load cert PEM round-trip
+        let sample_cert: str = acme.core.pem_encode("CERTIFICATE", b"sample-der")
+        save_cert_pem(cert_path, sample_cert)?
+        assert load_cert_pem(cert_path)? == sample_cert
+    }
+}

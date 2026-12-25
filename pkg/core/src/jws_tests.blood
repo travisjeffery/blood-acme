@@ -1,0 +1,86 @@
+namespace acme.core
+
+test "JWS flattened JSON with JWK signs, serializes, and verifies ES256" {
+    let key: P256Key = P256Key.from_array([0x22u8; 32])?
+    let payload: str = r#"{"contact":["mailto:ops@example.com"],"termsOfServiceAgreed":true}"#
+    let jws: FlattenedJws = sign_jws_jwk(
+        key,
+        "oFvnlFP1wIhRlYS2jTaXbA",
+        "https://acme-staging-v02.api.letsencrypt.org/acme/new-acct",
+        std.bytes.of_str(payload),
+    )?
+
+    let json_text: str = jws.to_json()
+    let parsed: FlattenedJws = FlattenedJws.from_json(json_text)?
+    assert parsed == jws
+
+    let (hdr, decoded_payload) = verify_jws_es256(parsed, key.public_uncompressed())?
+    assert hdr.alg == "ES256"
+    assert hdr.nonce == "oFvnlFP1wIhRlYS2jTaXbA"
+    assert hdr.url == "https://acme-staging-v02.api.letsencrypt.org/acme/new-acct"
+    assert hdr.kid is .None
+    assert hdr.jwk == .Some(Jwk.from_p256_key(key))
+    assert std.bytes.eq(decoded_payload.view_of(), payload)
+}
+
+test "JWS POST-as-GET with kid has empty payload string and verifies cleanly" {
+    let key: P256Key = P256Key.from_array([0x33u8; 32])?
+    let kid: str = "https://acme-staging-v02.api.letsencrypt.org/acme/acct/12345"
+    let url: str = "https://acme-staging-v02.api.letsencrypt.org/acme/order/12345/999"
+    let jws: FlattenedJws = sign_jws_kid(key, kid, "nonce-42", url, b"")?
+
+    assert jws.payload == ""
+    let (hdr, decoded_payload) = verify_jws_es256(jws, key.public_uncompressed())?
+    assert hdr.kid == .Some(kid)
+    assert hdr.jwk is .None
+    assert decoded_payload.is_empty()
+}
+
+test "JWS verification rejects tampered payload, wrong key, and mutually-violating headers" {
+    let key1: P256Key = P256Key.from_array([0x44u8; 32])?
+    let key2: P256Key = P256Key.from_array([0x55u8; 32])?
+    let jws: FlattenedJws = sign_jws_kid(
+        key1,
+        "https://example.test/acct/1",
+        "nonce-1",
+        "https://example.test/order/1",
+        b"{}",
+    )?
+
+    // Wrong key rejected
+    assert (try verify_jws_es256(jws, key2.public_uncompressed())) is .Err(Error.InvalidSignature { .. })
+
+    // Tampered payload rejected
+    let tampered: FlattenedJws = FlattenedJws { payload: base64url_encode(b"{\"a\":1}"), ..jws }
+    assert (try verify_jws_es256(tampered, key1.public_uncompressed())) is .Err(Error.InvalidSignature { .. })
+
+    // Both jwk and kid in protected header rejected per RFC 8555 §6.2
+    let jwk_json: str = Jwk.from_p256_key(key1).canonical_json()?
+    let both_hdr: str = r#"{"alg":"ES256","kid":"https://example.test/acct/1","jwk":"#
+    both_hdr.push(jwk_json)
+    both_hdr.push(r#","nonce":"n","url":"https://example.test/x"}"#)
+    assert (try parse_protected_header(base64url_encode(both_hdr))) is .Err(Error.InvalidJws { .. })
+
+    // Neither jwk nor kid rejected
+    let neither: str = r#"{"alg":"ES256","nonce":"n","url":"https://example.test/x"}"#
+    assert (try parse_protected_header(base64url_encode(neither))) is .Err(Error.InvalidJws { .. })
+}
+
+test "sign_jws_with supports custom external signing algorithms" {
+    let hdr_json: str = build_protected_header_kid(KidHeader {
+        alg: "RS256",
+        kid: "https://example.test/acct/9",
+        nonce: "n1",
+        url: "https://example.test/order",
+    })?
+    let jws: FlattenedJws = sign_jws_with(hdr_json, b"{\"test\":true}") { input =>
+        let digest: [u8; 32] = std.crypto.sha256(input)
+        let out: Vec<u8> = Vec.with_capacity<u8>(32)
+        out.push_bytes(digest)
+        out
+    }?
+    let parsed_hdr: ProtectedHeader = parse_protected_header(jws.protected)?
+    assert parsed_hdr.alg == "RS256"
+    assert parsed_hdr.kid == .Some("https://example.test/acct/9")
+    assert base64url_decode(jws.signature)?.len() == 32
+}
